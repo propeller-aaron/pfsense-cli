@@ -1187,6 +1187,9 @@ class PanShell(core.ShellBase):
 
     def set_service(self, v, k):
         name, port = v[0], v[1]
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,31}", name):
+            raise CliError(f"{name}: pfSense stores services as aliases, whose names allow only "
+                           f"letters, digits and _ (up to 31). Try {re.sub(r'[^A-Za-z0-9_]', '_', name)[:31]}.")
         proto = "tcp" if "tcp" in k else "udp"
         mt = re.fullmatch(r"(\d+)(?:-(\d+))?", port)
         if not mt or not 0 < int(mt.group(1)) <= 65535 or (

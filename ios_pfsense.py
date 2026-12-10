@@ -922,6 +922,10 @@ class IosShell(core.ShellBase):
             return f"{neg}object-group {x}"
         act = "permit" if r.get("type") == "pass" else "deny"
         proto = r.get("protocol") or "ip"
+        if r.get("ipprotocol") == "inet6":
+            proto = "ipv6" if proto == "ip" else f"ipv6 {proto}"
+        elif r.get("ipprotocol") == "inet46":
+            proto = "ip/ipv6" if proto == "ip" else f"ip/ipv6 {proto}"
         s = (f"{act} {proto} {a(r.get('source'))}{fmt_port(r.get('source_port'))} "
              f"{a(r.get('destination'))}{fmt_port(r.get('destination_port'))}")
         if r.get("disabled"):

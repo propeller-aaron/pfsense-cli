@@ -82,6 +82,13 @@ class IosTests(unittest.TestCase):
             "write memory", "", "sh ip route static", "exit"])
         self.assertIn("[OK]", out)
         self.assertIn("S    10.50.0.0/16 [1/0] via 192.168.20.5, SERVERS", out)
+        out = s.run("ios_pfsense.py", [
+            "en", "conf t", "no ip route 10.50.0.0 255.255.0.0", "end", "write memory", "",
+            "exit"])
+        self.assertIn("remove gateway GW_192_168_20_5", out)
+        with open(s.state, encoding="utf-8") as f:
+            names = [g["name"] for g in json.load(f)["gateways"]]
+        self.assertNotIn("GW_192_168_20_5", names)
 
     def test_placement_not_supported_rolls_back(self):
         s = Session()
@@ -108,11 +115,11 @@ class PanTests(unittest.TestCase):
         s = Session()
         out = s.run("panos_pfsense.py", [
             "configure",
-            "set service tcp-ssh protocol tcp port 22",
+            "set service tcp_ssh protocol tcp port 22",
             "set rulebase security rules ALLOW-WEB from LAN to SERVERS destination "
             "192.168.20.40 service service-https",
             "set rulebase security rules ALLOW-SSH from LAN to SERVERS source ADMIN_HOSTS "
-            "service tcp-ssh",
+            "service tcp_ssh",
             "move rulebase security rules ALLOW-SSH top",
             "set network virtual-router default routing-table ip static-route LAB "
             "destination 10.50.0.0/16 nexthop ip-address 192.168.20.5",

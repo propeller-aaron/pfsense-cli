@@ -99,6 +99,20 @@ def contains(ip, prefix_ip, prefix):
         return False
 
 
+def _prefix(v):
+    """'24', 24 or '255.255.255.0' -> 24; anything else -> None."""
+    if v is None or v == "":
+        return None
+    if str(v).isdigit():
+        return int(v)
+    if parse_ip(str(v)):
+        try:
+            return mask_to_prefix(str(v))
+        except ValueError:
+            return None
+    return None
+
+
 def now_iso():
     return dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
@@ -686,7 +700,7 @@ class Backend:
                 "subnet": int(subnet) if str(subnet or "").isdigit() else None,
                 "status": s.get("status") or "unknown",
                 "live_ip": s.get("ipaddr") or None,
-                "live_subnet": int(s["subnet"]) if str(s.get("subnet") or "").isdigit() else None,
+                "live_subnet": _prefix(s.get("subnet")),
                 "mac": s.get("macaddr") or "",
             }
         gateways = {}
@@ -849,6 +863,9 @@ def is_risky(actions):
 # Planner: live + candidate -> actions
 # --------------------------------------------------------------------------
 
+AUTO_GW_DESCR = "added by "  # gateways the tools create for a new next hop
+
+
 def managed_rules(rules, iface, ns_re):
     out = []
     for r in rules:
@@ -879,7 +896,13 @@ def plan(live, cand, ns_re):
         for n in lmine:
             if n not in cand["aliases"]:
                 late.append({"op": "delete_alias", "name": n})
+    used = {r["gateway"] for r in cand["routes"]}
+    for name, g in live["gateways"].items():
+        if (g.get("descr") or "").startswith(AUTO_GW_DESCR) and name not in used:
+            late.append({"op": "delete_gateway", "name": name})
     for name, g in cand["gateways"].items():
+        if name not in used and (g.get("descr") or "").startswith(AUTO_GW_DESCR):
+            continue
         if name not in live["gateways"]:
             acts.append({"op": "create_gateway", "name": name, "interface": g["interface"],
                          "gateway": g["gateway"], "descr": g.get("descr", "")})
@@ -933,6 +956,8 @@ def describe_action(act, live):
     op = act["op"]
     if op == "create_gateway":
         return f"add gateway {act['name']} = {act['gateway']} on {names.get(act['interface'], act['interface'])}"
+    if op == "delete_gateway":
+        return f"remove gateway {act['name']} (no route uses it any more)"
     if op == "create_route":
         return f"add static route {act['network']} via {act['gateway']}"
     if op == "delete_route":

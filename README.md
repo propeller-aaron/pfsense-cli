@@ -10,10 +10,10 @@ PAN-OS can manage a pfSense firewall with the commands they already know.
 
 Both use `pfsense_core.py` (pfSense REST API, staging, commit, rollback, audit log).
 
-> **Status: early.** Everything is tested against the built-in mock firewall
-> (`python -m unittest discover -s tests`). It has **not yet been run against a real
-> pfSense**. In particular, check on a lab firewall that the REST API package honours
-> rule `placement` (the tools check this after every commit and roll back if not).
+> **Status: early.** Tested against the built-in mock firewall
+> (`python -m unittest discover -s tests`) and end to end on a real **pfSense CE 2.9.2**
+> with REST API v2 (commit, confirm, rule placement, reorder, rollback). Not yet run
+> on pfSense Plus. The tools still check rule order after every commit.
 
 ## Requirements
 
