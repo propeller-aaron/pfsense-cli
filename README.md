@@ -5,10 +5,7 @@
 Vendor-style command lines for pfSense, so people who know Cisco IOS or Palo Alto
 PAN-OS can manage a pfSense firewall with the commands they already know.
 
-<p align="center"><img src="docs/overview.png" alt="Cisco IOS-style and PAN-OS-style command lines, both driving one pfSense firewall" width="720"></p>
-
-<p align="center"><sub>The scripts speak Cisco IOS and PAN-OS command syntax; the only device
-they manage is pfSense. They do not connect to Cisco or Palo Alto equipment.</sub></p>
+<p align="center"><img src="docs/overview.svg" alt="ios_pfsense.py and panos_pfsense.py feed pfsense_core.py, which manages one pfSense firewall over the REST API (SSH optional) or the built-in lab firewall" width="900"></p>
 
 > **A learning and practice tool, not a production firewall.** These scripts imitate the
 > IOS and PAN-OS command lines on top of pfSense so you can learn and practise vendor
