@@ -167,17 +167,42 @@ def rule_body(rule):
 # Line editor
 # --------------------------------------------------------------------------
 
+class IdleTimeout(Exception):
+    pass
+
+
 class LineReader:
     """Reads one command line. ? shows help at once, Tab completes."""
 
     def __init__(self):
         self.tty = sys.stdin.isatty() and sys.stdout.isatty()
         self.history = []
+        self.history_size = 20
+        self.idle_timeout = 0  # seconds; 0 = never
         if self.tty and os.name == "nt":
             os.system("")  # turn on ANSI escape handling in the Windows console
 
     # -- keys ---------------------------------------------------------------
-    def _getkey(self):
+    def _wait(self, timeout):
+        """Wait for a key for up to timeout seconds (0 = forever)."""
+        if not timeout:
+            return True
+        import time
+        end = time.monotonic() + timeout
+        if os.name == "nt":
+            import msvcrt
+            while time.monotonic() < end:
+                if msvcrt.kbhit():
+                    return True
+                time.sleep(0.05)
+            return False
+        import select
+        r, _, _ = select.select([sys.stdin], [], [], max(0, end - time.monotonic()))
+        return bool(r)
+
+    def _getkey(self, timeout=0):
+        if not self._wait(timeout):
+            raise IdleTimeout()
         if os.name == "nt":
             import msvcrt
             ch = msvcrt.getwch()
@@ -228,6 +253,9 @@ class LineReader:
                 raise EOFError
             line = line.rstrip("\r\n")
             print(prompt + line)
+            if line.strip() and not line.endswith("?"):
+                self.history.append(line)
+                del self.history[:-max(self.history_size, 1)]
             if line.endswith("?"):
                 on_help(line[:-1])
                 return None
@@ -237,12 +265,13 @@ class LineReader:
         sys.stdout.write(prompt)
         sys.stdout.flush()
         while True:
-            k = self._getkey()
+            k = self._getkey(self.idle_timeout)
             if k in ("\r", "\n"):
                 sys.stdout.write("\n")
                 sys.stdout.flush()
                 if buf.strip():
                     self.history.append(buf)
+                    del self.history[:-max(self.history_size, 1)]
                 return buf
             if k == "?":
                 sys.stdout.write("?\n")
@@ -487,10 +516,10 @@ class RestAPI:
             except Exception:
                 pass
 
-    def call(self, method, path, params=None, body=None):
+    def call(self, method, path, params=None, body=None, timeout=None):
         try:
             r = self.s.request(method, self.base + path, params=params,
-                               json=body, timeout=self.timeout)
+                               json=body, timeout=timeout or self.timeout)
         except self.requests.RequestException as e:
             raise ApiError(f"{method} {path}: {e}")
         try:
@@ -570,6 +599,31 @@ MOCK_SEED = {
 }
 
 
+MOCK_EXTRA = {
+    "dns": {"dnsallowoverride": False, "dnslocalhost": None, "dnsserver": ["1.1.1.1", "9.9.9.9"]},
+    "timezone": {"timezone": "America/Denver"},
+    "logsettings": {"enableremotelogging": False, "remoteserver": None, "remoteserver2": None,
+                    "remoteserver3": None, "logall": None},
+    "ntp": [{"timeserver": "0.pool.ntp.org", "type": "pool", "prefer": False, "noselect": False}],
+    "system": {"platform": "Mock appliance", "serial": "MOCK0001", "uptime": "3 Days 04 Hours",
+               "cpu_model": "Mock CPU @ 2.0GHz", "cpu_count": 4, "cpu_usage": 3.5,
+               "cpu_load_avg": [0.12, 0.10, 0.08], "mem_usage": 31, "swap_usage": 0,
+               "disk_usage": 12, "temp_c": 41.0},
+    "services": [{"name": "unbound", "description": "DNS Resolver", "enabled": True, "status": True},
+                 {"name": "ntpd", "description": "NTP clock sync", "enabled": True, "status": True},
+                 {"name": "sshd", "description": "Secure Shell Daemon", "enabled": True,
+                  "status": True}],
+    "arp": [{"ip_address": "192.168.10.50", "mac_address": "02:00:00:00:10:50", "interface": "LAN",
+             "expires": "Expires in 1100 seconds", "permanent": False, "hostname": "admin1"},
+            {"ip_address": "192.168.10.1", "mac_address": "02:00:00:00:00:02", "interface": "LAN",
+             "expires": "Permanent", "permanent": True, "hostname": "?"}],
+    "revisions": [{"time": 1796900000, "description": "admin@192.168.10.50: Saved rule",
+                   "version": "24.6", "filesize": 16000}],
+    "syslog": ["Dec 10 09:00:01 lab-fw sshd[100]: Accepted publickey for admin",
+               "Dec 10 09:05:12 lab-fw check_reload_status[519]: Reloading filter"],
+}
+
+
 class MockAPI:
     """An in-memory firewall that answers the same paths as RestAPI.
     With state_file, changes survive between runs (for testing rollback)."""
@@ -582,7 +636,10 @@ class MockAPI:
                 self.db = json.load(f)
         else:
             self.db = copy.deepcopy(MOCK_SEED)
+        for k, v in MOCK_EXTRA.items():
+            self.db.setdefault(k, copy.deepcopy(v))
         self.applied = []
+        self.rebooted = False
         self._tracker = 2000000000
 
     def _save(self):
@@ -594,12 +651,69 @@ class MockAPI:
     def _with_ids(items):
         return [dict(x, id=i) for i, x in enumerate(items)]
 
-    def call(self, method, path, params=None, body=None):
+    def call(self, method, path, params=None, body=None, timeout=None):
         db = self.db
         body = copy.deepcopy(body) if body else {}
         params = params or {}
+        singles = {"system/dns": "dns", "system/timezone": "timezone",
+                   "status/logs/settings": "logsettings", "system/hostname": "hostname"}
+        if method == "PATCH" and path in singles:
+            db[singles[path]].update(body)
+            self._save()
+            return db[singles[path]]
+        if path == "services/ntp/time_server":
+            if method == "POST":
+                db["ntp"].append(body)
+                self._save()
+                return body
+            if method == "DELETE":
+                gone = db["ntp"].pop(int(params.get("id", -1)))
+                self._save()
+                return gone
+        if method == "POST" and path == "diagnostics/ping":
+            ok = not str(body.get("host", "")).startswith("192.0.2.")
+            n = int(body.get("count") or 3)
+            lines = [f"PING {body['host']} ({body['host']}): 56 data bytes"]
+            if ok:
+                lines += [f"64 bytes from {body['host']}: icmp_seq={i} ttl=64 time=0.{5 + i} ms"
+                          for i in range(n)]
+            lines += ["", f"--- {body['host']} ping statistics ---",
+                      f"{n} packets transmitted, {n if ok else 0} packets received, "
+                      f"{'0.0' if ok else '100.0'}% packet loss"]
+            if ok:
+                lines.append("round-trip min/avg/max/stddev = 0.500/0.600/0.700/0.080 ms")
+            return {"output": "\n".join(lines), "result_code": 0 if ok else 2}
+        if method == "POST" and path == "diagnostics/command_prompt":
+            cmd = body.get("command", "")
+            if cmd.startswith("traceroute"):
+                dest = cmd.split()[-1]
+                out = (f"traceroute to {dest} ({dest}), 15 hops max, 40 byte packets\n"
+                       f" 1  203.0.113.1  0.512 ms  0.433 ms  0.401 ms\n"
+                       f" 2  {dest}  1.201 ms  1.115 ms  1.090 ms")
+            elif cmd.startswith("ntpq"):
+                out = ("     remote           refid      st t when poll reach   delay   offset  jitter\n"
+                       "==============================================================================\n"
+                       " 0.pool.ntp.org  .POOL.          16 p    -   64    0    0.000   +0.000   0.000\n"
+                       "*192.0.2.123     .GPS.            1 u   33   64  377   12.110   -0.215   0.310")
+            else:
+                raise ApiError("POST diagnostics/command_prompt: the mock only runs traceroute and ntpq")
+            return {"output": out, "result_code": 0}
+        if method == "POST" and path == "diagnostics/reboot":
+            self.rebooted = True
+            return {}
         if method == "GET":
             table = {
+                "system/dns": lambda: db["dns"],
+                "system/timezone": lambda: db["timezone"],
+                "status/logs/settings": lambda: db["logsettings"],
+                "services/ntp/time_servers": lambda: self._with_ids(db["ntp"]),
+                "status/system": lambda: db["system"],
+                "status/services": lambda: self._with_ids(db["services"]),
+                "diagnostics/arp_table": lambda: self._with_ids(db["arp"]),
+                "diagnostics/config_history/revisions": lambda: self._with_ids(db["revisions"]),
+                "services/dns_resolver/host_overrides": lambda: [],
+                "status/logs/system": lambda: [{"id": i, "text": t}
+                                               for i, t in enumerate(db["syslog"])],
                 "system/hostname": lambda: db["hostname"],
                 "system/version": lambda: db["version"],
                 "interfaces": lambda: copy.deepcopy(db["interfaces"]),
@@ -720,7 +834,20 @@ class Backend:
             aliases = {x["name"]: x for x in (a.call("GET", "firewall/aliases") or [])}
         except ApiError:
             aliases = {}
+        settings = {"hostname": {"hostname": host.get("hostname"), "domain": host.get("domain")}}
+        for key, path, fields in SETTING_PATHS[1:]:
+            try:
+                d = a.call("GET", path) or {}
+                settings[key] = {f: d.get(f) for f in fields}
+            except ApiError:
+                settings[key] = None
+        try:
+            settings["ntp"] = [{k: t.get(k) for k in ("timeserver", "type", "prefer", "noselect")}
+                               for t in (a.call("GET", "services/ntp/time_servers") or [])]
+        except ApiError:
+            settings["ntp"] = None
         return {
+            "settings": settings,
             "hostname": host.get("hostname") or "pfsense",
             "version": ver.get("version") or "unknown",
             "interfaces": interfaces,
@@ -729,6 +856,16 @@ class Backend:
             "rules": rules,
             "aliases": aliases,
         }
+
+    def get(self, path, params=None):
+        """A read-only call for show commands."""
+        return self.api.call("GET", path, params=params)
+
+    def post(self, path, body=None, timeout=None):
+        """For diagnostics (ping, traceroute, reboot), not configuration."""
+        if timeout:
+            return self.api.call("POST", path, body=body or {}, timeout=timeout)
+        return self.api.call("POST", path, body=body or {})
 
     # -- helpers --------------------------------------------------------------
     def _rules(self):
@@ -825,6 +962,22 @@ class Backend:
                     return {"op": "create_alias", "name": x["name"], "type": x.get("type"),
                             "address": x.get("address"), "descr": x.get("descr") or ""}
             raise ApiError(f"alias {act['name']} not found")
+        if op == "patch_setting":
+            cur = a.call("GET", act["path"]) or {}
+            old = {k: cur.get(k) for k in act["fields"]}
+            a.call("PATCH", act["path"], body=act["fields"])
+            return {"op": "patch_setting", "path": act["path"], "fields": old,
+                    "label": act.get("label", "")}
+        if op == "create_ntp":
+            a.call("POST", "services/ntp/time_server", body=act["server"])
+            return {"op": "delete_ntp", "timeserver": act["server"]["timeserver"]}
+        if op == "delete_ntp":
+            for t in a.call("GET", "services/ntp/time_servers") or []:
+                if t.get("timeserver") == act["timeserver"]:
+                    a.call("DELETE", "services/ntp/time_server", params={"id": t["id"]})
+                    return {"op": "create_ntp", "server": {
+                        k: t.get(k) for k in ("timeserver", "type", "prefer", "noselect")}}
+            raise ApiError(f"time server {act['timeserver']} not found")
         if op == "verify_order":
             rules = self._rules()
             got = [tag_of(rules[i]) for i in self._iface_positions(rules, act["iface"])]
@@ -865,6 +1018,15 @@ def is_risky(actions):
 
 AUTO_GW_DESCR = "added by "  # gateways the tools create for a new next hop
 
+# (key in live["settings"], API path, fields the tools read and write)
+SETTING_PATHS = [
+    ("hostname", "system/hostname", ("hostname", "domain")),
+    ("dns", "system/dns", ("dnsserver",)),
+    ("timezone", "system/timezone", ("timezone",)),
+    ("logs", "status/logs/settings", ("enableremotelogging", "remoteserver", "remoteserver2",
+                                      "remoteserver3", "logall")),
+]
+
 
 def managed_rules(rules, iface, ns_re):
     out = []
@@ -896,6 +1058,26 @@ def plan(live, cand, ns_re):
         for n in lmine:
             if n not in cand["aliases"]:
                 late.append({"op": "delete_alias", "name": n})
+    ls, cs = live.get("settings"), cand.get("settings")
+    if ls and cs:
+        for key, path, _ in SETTING_PATHS:
+            if ls.get(key) is None or cs.get(key) is None:
+                continue
+            fields = {f: v for f, v in cs[key].items() if ls[key].get(f) != v}
+            if fields:
+                acts.append({"op": "patch_setting", "path": path, "fields": fields, "label": key})
+        if ls.get("ntp") is not None and cs.get("ntp") is not None:
+            lnt = {t["timeserver"]: t for t in ls["ntp"]}
+            cnt = {t["timeserver"]: t for t in cs["ntp"]}
+            for n, t in cnt.items():
+                if n not in lnt:
+                    acts.append({"op": "create_ntp", "server": t})
+                elif lnt[n] != t:
+                    late.append({"op": "delete_ntp", "timeserver": n})
+                    late.append({"op": "create_ntp", "server": t})
+            for n in lnt:
+                if n not in cnt:
+                    late.append({"op": "delete_ntp", "timeserver": n})
     used = {r["gateway"] for r in cand["routes"]}
     for name, g in live["gateways"].items():
         if (g.get("descr") or "").startswith(AUTO_GW_DESCR) and name not in used:
@@ -956,6 +1138,13 @@ def describe_action(act, live):
     op = act["op"]
     if op == "create_gateway":
         return f"add gateway {act['name']} = {act['gateway']} on {names.get(act['interface'], act['interface'])}"
+    if op == "patch_setting":
+        f = ", ".join(f"{k}={v}" for k, v in act["fields"].items())
+        return f"change system setting ({act.get('label') or act['path']}): {f}"
+    if op == "create_ntp":
+        return f"add NTP server {act['server']['timeserver']}"
+    if op == "delete_ntp":
+        return f"remove NTP server {act['timeserver']}"
     if op == "delete_gateway":
         return f"remove gateway {act['name']} (no route uses it any more)"
     if op == "create_route":
@@ -1151,6 +1340,9 @@ class ShellBase:
         self.reader = LineReader()
         self.committer = Committer(backend, self.tool, out=self._async_out)
         self.capture = None
+        self.out_buf = None
+        self.term_length = 24
+        self.term_width = 80
         self.live = backend.load()
         self.ops = []          # staged commands (front-end specific dicts)
         self.op_lines = []     # the command lines that staged them
@@ -1160,10 +1352,52 @@ class ShellBase:
     def p(self, text=""):
         if self.capture is not None:
             self.capture.extend(str(text).split("\n"))
+        elif self.out_buf is not None:
+            self.out_buf.extend(str(text).split("\n"))
         else:
             print(text)
 
+    def flush(self):
+        if self.out_buf:
+            lines, self.out_buf = self.out_buf, []
+            self.page(lines)
+
+    def ask(self, question, default="y"):
+        self.flush()
+        return ask(question, default)
+
+    def page(self, lines):
+        """Print lines, pausing with --More-- every terminal length."""
+        n = self.term_length
+        if not self.reader.tty or not n or len(lines) < n:
+            for l in lines:
+                print(l)
+            return
+        i = 0
+        step = n - 1
+        while i < len(lines):
+            for l in lines[i:i + step]:
+                print(l)
+            i += step
+            if i >= len(lines):
+                break
+            sys.stdout.write(" --More-- ")
+            sys.stdout.flush()
+            try:
+                k = self.reader._getkey()
+            except IdleTimeout:
+                k = "q"
+            sys.stdout.write("\r" + " " * 10 + "\r")
+            if k in ("\r", "\n"):
+                step = 1
+            elif k == " ":
+                step = n - 1
+            else:
+                break
+
     def _async_out(self, text):
+        if self.out_buf and threading.current_thread() is threading.main_thread():
+            self.flush()
         print(text)
         sys.stdout.flush()
 
@@ -1274,6 +1508,7 @@ class ShellBase:
             return
         if filt is not None:
             self.capture = []
+        self.out_buf = []
         try:
             try:
                 w = walk(root, [t for t, _ in toks])
@@ -1292,8 +1527,9 @@ class ShellBase:
         finally:
             if filt is not None:
                 lines, self.capture = self.capture, None
-                for l in self.apply_filter(lines, filt):
-                    print(l)
+                self.out_buf.extend(self.apply_filter(lines, filt))
+            lines, self.out_buf = self.out_buf, None
+            self.page(lines)
 
     def apply_filter(self, lines, filt):
         parts = filt.split(None, 1)
@@ -1305,10 +1541,33 @@ class ShellBase:
             rx = re.compile(pat)
         except re.error:
             return ["% Invalid regular expression"]
-        for name in ("include", "exclude", "begin", "match"):
+        for name in ("include", "exclude", "begin", "section", "count", "match",
+                     "redirect", "append", "tee"):
             if name.startswith(how):
                 how = name
                 break
+        if how in ("redirect", "append", "tee"):
+            path = os.path.expanduser(pat.strip())
+            if not path:
+                return ["% A file name is needed"]
+            try:
+                with open(path, "a" if how == "append" else "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+            except OSError as e:
+                return [f"% Could not write {path}: {e}"]
+            return lines if how == "tee" else []
+        if how == "count":
+            return [f"Number of lines which match regexp = {sum(1 for l in lines if rx.search(l))}"]
+        if how == "section":
+            out, keep = [], False
+            for l in lines:
+                if l and not l[0].isspace():
+                    keep = bool(rx.search(l))
+                elif l.strip() and rx.search(l):
+                    keep = keep or True
+                if keep or rx.search(l):
+                    out.append(l)
+            return out
         if how in ("include", "match"):
             return [l for l in lines if rx.search(l)]
         if how == "exclude":
@@ -1327,6 +1586,9 @@ class ShellBase:
             try:
                 line = self.reader.read(self.prompt(), self.show_help, self.complete)
             except EOFError:
+                break
+            except IdleTimeout:
+                print("\n% Session idle timeout exceeded; logging out.")
                 break
             except KeyboardInterrupt:
                 line = "\x03"

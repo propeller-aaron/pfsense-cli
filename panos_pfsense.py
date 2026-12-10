@@ -1092,7 +1092,7 @@ class PanShell(core.ShellBase):
         self.p(f"Last commit {e['id']} by {e['user']} at {e['time']}:")
         for c in e["commands"]:
             self.p("  " + c)
-        if not ask("Undo it? (y or n) ", default="n"):
+        if not self.ask("Undo it? (y or n) ", default="n"):
             return
         self.committer.rollback(e["id"])
         self.refresh()
@@ -1105,7 +1105,7 @@ class PanShell(core.ShellBase):
             self.path = []
             return
         if self.ops:
-            if not ask("There are uncommitted changes. Exit with uncommitted changes? (y or n) ",
+            if not self.ask("There are uncommitted changes. Exit with uncommitted changes? (y or n) ",
                        default="n"):
                 return
         self.mode = "op"
@@ -1250,7 +1250,7 @@ class PanShell(core.ShellBase):
                 if gui:
                     self.p(f"  ! {len(gui)} pfSense GUI rule(s) on {cand['interfaces'][iid]['name']} "
                            f"will sit below interzone-default deny and stop matching.")
-        if not ask("Commit? (y or n) ", default="n"):
+        if not self.ask("Commit? (y or n) ", default="n"):
             self.p("Commit cancelled. Changes are still in the candidate configuration.")
             return
         jobs = len(self.committer.journal()) + 1

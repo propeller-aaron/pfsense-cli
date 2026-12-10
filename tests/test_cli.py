@@ -39,6 +39,44 @@ class Session:
 
 
 class IosTests(unittest.TestCase):
+    def test_system_settings_diagnostics_and_line(self):
+        s = Session()
+        out = s.run("ios_pfsense.py", [
+            "terminal length 0", "ping 192.168.10.50 repeat 3", "ping 192.0.2.1 repeat 2",
+            "traceroute 8.8.8.8", "en", "show arp", "show ntp status", "show logging",
+            "conf t", "hostname edge-fw", "ip domain-name example.net", "ip name-server 8.8.8.8",
+            "ntp server 192.0.2.10 prefer", "logging host 192.168.10.60",
+            "clock timezone MST -7", "banner motd hello", "line vty 0 4", "exec-timeout 15 0",
+            "exit", "alias exec sib show ip interface brief", "end", "write memory", "",
+            "show running-config", "sib", "dir", "exit"])
+        self.assertIn("!!!", out)
+        self.assertIn("Success rate is 0 percent (0/2)", out)
+        self.assertIn("  2 8.8.8.8", out)
+        self.assertIn("0200.0000.1050", out)
+        self.assertIn("Clock is synchronized, stratum 2", out)
+        self.assertIn("Accepted publickey", out)
+        self.assertIn("Not available on pfSense", out)
+        self.assertIn("edge-fw#", out)
+        for line in ("hostname edge-fw", "clock timezone Etc/GMT+7", "ip domain name example.net",
+                     "ip name-server 8.8.8.8", "logging host 192.168.10.60",
+                     "ntp server 192.0.2.10 prefer", " exec-timeout 15 0",
+                     "alias exec sib show ip interface brief"):
+            self.assertIn(line, out)
+        self.assertIn("WAN2                   unassigned", out)
+        with open(s.state, encoding="utf-8") as f:
+            db = json.load(f)
+        self.assertEqual(db["hostname"]["hostname"], "edge-fw")
+        self.assertEqual(db["timezone"]["timezone"], "Etc/GMT+7")
+        self.assertTrue(db["logsettings"]["enableremotelogging"])
+        out = s.run("ios_pfsense.py", ["en", "rollback", "", "show run | include hostname",
+                                       "exit"])
+        self.assertIn("hostname lab-fw", out)
+        with open(s.state, encoding="utf-8") as f:
+            db = json.load(f)
+        self.assertEqual(db["dns"]["dnsserver"], ["1.1.1.1", "9.9.9.9"])
+        self.assertFalse(db["logsettings"]["enableremotelogging"])
+        self.assertEqual([t["timeserver"] for t in db["ntp"]], ["0.pool.ntp.org"])
+
     def test_acl_commit_confirm_and_rollback(self):
         s = Session()
         out = s.run("ios_pfsense.py", [

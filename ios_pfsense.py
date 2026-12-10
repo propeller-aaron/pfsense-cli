@@ -15,6 +15,8 @@ import argparse
 import copy
 import datetime as dt
 import ipaddress
+import json
+import os
 import re
 import sys
 
@@ -39,6 +41,12 @@ PORT_NAME = {80: "www", 22: "ssh", 23: "telnet", 25: "smtp", 53: "domain", 21: "
 # --------------------------------------------------------------------------
 # ACL entries
 # --------------------------------------------------------------------------
+
+HOST_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.:-]{0,252})")
+PREFS_FILE = os.path.join(core.STATE_DIR, "ios-prefs.json")
+DEFAULT_ALIASES = {"h": "help", "lo": "logout", "p": "ping", "s": "show", "w": "where"}
+WORD_RE = re.compile(r"^\s*(\S+)")
+
 
 class _Need(Exception):
     def __init__(self, options):
@@ -323,6 +331,7 @@ def ios_model(live):
          "routes": copy.deepcopy(live["routes"]),
          "aliases": live["aliases"],
          "acls": {}, "acl_type": {}, "bindings": {}, "remarks": {},
+         "settings": copy.deepcopy(live.get("settings") or {}),
          "foreign": set()}
     for r in live["rules"]:
         t = tag_of(r)
@@ -461,8 +470,64 @@ def apply_op(m, op):
             raise CliError(f"% {op['name']} is not applied to "
                            f"{m['interfaces'][op['iface']]['name']}.")
         del m["bindings"][op["iface"]]
+    elif k in ("set", "ns_add", "ns_del", "ntp_add", "ntp_del", "log_add", "log_del"):
+        apply_setting(m, op)
     else:
         raise CliError(f"% Internal error: unknown op {k}")
+
+
+def _need_setting(m, key, what):
+    st = m["settings"].get(key)
+    if st is None:
+        raise CliError(f"% This firewall's REST API does not offer {what}.")
+    return st
+
+
+def apply_setting(m, op):
+    k = op["kind"]
+    if k == "set":
+        _need_setting(m, op["key"], op["key"])[op["field"]] = op["value"]
+    elif k in ("ns_add", "ns_del"):
+        st = _need_setting(m, "dns", "DNS server settings")
+        cur = list(st.get("dnsserver") or [])
+        if k == "ns_add":
+            for x in op["servers"]:
+                if x not in cur:
+                    cur.append(x)
+            if len(cur) > 4:
+                raise CliError("% pfSense holds up to 4 DNS servers in this list.")
+        else:
+            cur = [x for x in cur if op["servers"] and x not in op["servers"]]
+        st["dnsserver"] = cur
+    elif k in ("ntp_add", "ntp_del"):
+        if m["settings"].get("ntp") is None:
+            raise CliError("% This firewall's REST API does not offer NTP settings.")
+        lst = [t for t in m["settings"]["ntp"] if t["timeserver"] != op["server"]]
+        if k == "ntp_add":
+            lst.append({"timeserver": op["server"],
+                        "type": "pool" if "pool" in op["server"] else "server",
+                        "prefer": bool(op.get("prefer")), "noselect": False})
+        elif len(lst) == len(m["settings"]["ntp"]):
+            raise CliError(f"% {op['server']} is not an NTP server here.")
+        m["settings"]["ntp"] = lst
+    else:
+        st = _need_setting(m, "logs", "syslog settings")
+        slots = ("remoteserver", "remoteserver2", "remoteserver3")
+        hosts = [st.get(x) for x in slots if st.get(x)]
+        if k == "log_add":
+            if op["server"] not in hosts:
+                if len(hosts) >= 3:
+                    raise CliError("% pfSense sends to at most 3 remote syslog servers.")
+                hosts.append(op["server"])
+        else:
+            if op["server"] not in hosts:
+                raise CliError(f"% {op['server']} is not a logging host here.")
+            hosts.remove(op["server"])
+        for i, x in enumerate(slots):
+            st[x] = hosts[i] if i < len(hosts) else None
+        st["enableremotelogging"] = bool(hosts)
+        if hosts:
+            st["logall"] = True
 
 
 def replay(base, ops):
@@ -495,7 +560,7 @@ def plan_candidate(m):
                                        "descr": f"{deny_tag} implicit deny"}))
         managed[iid] = desired
     return {"interfaces": m["interfaces"], "gateways": m["gateways"],
-            "routes": m["routes"], "managed": managed}
+            "routes": m["routes"], "managed": managed, "settings": m["settings"]}
 
 
 # --------------------------------------------------------------------------
@@ -513,12 +578,14 @@ class IosShell(core.ShellBase):
         self.cur_acl = None
         self.base = ios_model(self.live)
         self.cand = copy.deepcopy(self.base)
+        self._load_prefs()
         self.trees = {
             "exec": self._exec_tree(),
             "priv": self._priv_tree(),
             "config": self._config_tree(),
             "config-if": self._if_tree(),
             "config-acl": self._acl_tree(),
+            "config-line": self._line_tree(),
         }
 
     @property
@@ -535,6 +602,8 @@ class IosShell(core.ShellBase):
             return f"{h}(config)#"
         if self.mode == "config-if":
             return f"{h}(config-if)#"
+        if self.mode == "config-line":
+            return f"{h}(config-line)#"
         t = "std" if self.cand["acl_type"].get(self.cur_acl) == "standard" else "ext"
         return f"{h}(config-{t}-nacl)#"
 
@@ -545,8 +614,17 @@ class IosShell(core.ShellBase):
         if self.mode.startswith("config"):
             m = re.match(r"^\s*do(\s+|$)", line)
             if m:
-                return self.trees["priv"], line[m.end():]
-        return self.root(), line
+                return self.trees["priv"], self._expand(line[m.end():], self.trees["priv"])
+            return self.root(), line
+        return self.root(), self._expand(line, self.root())
+
+    def _expand(self, line, root):
+        m = WORD_RE.match(line)
+        if m:
+            al = self._aliases()
+            if m.group(1) in al and m.group(1) not in {c.word for c in root.children}:
+                return al[m.group(1)] + line[m.end():]
+        return line
 
     def on_ctrl_c(self):
         if self.mode.startswith("config"):
@@ -591,12 +669,34 @@ class IosShell(core.ShellBase):
                      self.show_ip_int_brief)),
                kw("route", "IP routing table", self.show_ip_route,
                   kw("connected", "Connected networks", self.show_ip_route),
-                  kw("static", "Static routes", self.show_ip_route))),
+                  kw("static", "Static routes", self.show_ip_route)),
+               kw("arp", "IP ARP table", self.show_arp)),
+            kw("arp", "ARP table", self.show_arp),
+            kw("hosts", "IP domain-name, lookup style, nameservers, and host table",
+               self.show_hosts),
+            kw("ntp", "Network time protocol", None,
+               kw("associations", "NTP associations", self.show_ntp_assoc),
+               kw("status", "NTP status", self.show_ntp_status)),
+            kw("processes", "Active process statistics", self.show_processes,
+               kw("cpu", "Show CPU use per process", self.show_processes),
+               kw("memory", "Show memory use per process", self.show_processes)),
+            kw("memory", "Memory statistics", self.show_memory),
+            kw("environment", "Environmental monitor statistics", self.show_environment),
+            kw("inventory", "Show the physical inventory", self.show_inventory),
+            kw("hardware", "Hardware status (same as show version)", self.show_version),
+            kw("protocols", "Active network routing protocols", self.show_protocols),
+            kw("users", "Display information about terminal lines", self.show_users),
+            kw("whoami", "Info on current tty line", self.show_users),
+            kw("terminal", "Display terminal configuration parameters", self.show_terminal),
+            kw("aliases", "Display alias commands", self.show_aliases),
+            kw("debugging", "State of each debugging option", self.show_debugging),
             kw("interfaces", "Interface status and configuration", self.show_interfaces,
                arg("word", "Interface name", self.show_interfaces)),
             kw("version", "System hardware and software status", self.show_version),
-            kw("clock", "Display the system clock", self.show_clock),
-            kw("history", "Display the session command history", self.show_history),
+            kw("clock", "Display the system clock", self.show_clock,
+               kw("detail", "Display detailed information", self.show_clock)),
+            kw("history", "Display the session command history", self.show_history,
+               kw("all", "Display all the commands in the history", self.show_history)),
         )
         if priv:
             s.add(
@@ -605,8 +705,50 @@ class IosShell(core.ShellBase):
                 kw("pending", "Staged changes that are not committed yet", self.show_pending),
                 kw("commits", "Commit history for this firewall (with rollback state)",
                    self.show_commits),
+                kw("logging", "Show the contents of logging buffers", self.show_logging),
+                kw("archive", "Archive of the running configuration information",
+                   self.show_archive,
+                   kw("log", "Show the contents of archive logging", None,
+                      kw("config", "Configuration change log (commits made here)",
+                         self.show_commits,
+                         kw("all", "List all the commits", self.show_commits))),
+                   kw("config", "Archived configuration", None,
+                      kw("rollback", "Rollback confirmed change", None,
+                         kw("timer", "Time left before the change rolls back",
+                            self.show_rollback_timer)))),
+                kw("tech-support", "Show system information for Tech-Support", self.show_tech),
             )
         return s
+
+    def _common_exec(self):
+        def src(*ch):
+            return kw("source", "Specify source address or name", None,
+                      arg("word", "Source address or interface name", self.ping, *ch))
+
+        def rep(*ch):
+            return kw("repeat", "Specify repeat count", None,
+                      arg("num:1-100", "Repeat count", self.ping, *ch))
+        return [
+            kw("ping", "Send echo messages", None,
+               arg("word", "Ping destination address or hostname", self.ping, rep(src()), src(rep()))),
+            kw("traceroute", "Trace route to destination", None,
+               arg("word", "Trace route to destination address or hostname", self.traceroute)),
+            kw("terminal", "Set terminal line parameters", None,
+               kw("length", "Set number of lines on a screen", None,
+                  arg("num:0-512", "Number of lines on screen (0 for no pausing)",
+                      self.term_length_cmd)),
+               kw("width", "Set width of the display terminal", None,
+                  arg("num:0-512", "Number of characters on a screen line", self.term_width_cmd)),
+               kw("history", "Enable and control the command history function", self.term_hist,
+                  kw("size", "Set history buffer size", None,
+                     arg("num:0-256", "Size of history buffer", self.term_hist))),
+               kw("no", "Negate a command or set its defaults", None,
+                  kw("length", "Turn off paging", self.term_length_cmd),
+                  kw("history", "Disable the command history", self.term_nohist))),
+            kw("help", "Description of the interactive help system", self.help_cmd),
+            kw("where", "List active connections", self.show_users),
+            kw("systat", "Display information about terminal lines", self.show_users),
+        ]
 
     def _exec_tree(self):
         return core.Node("", "").add(
@@ -614,29 +756,66 @@ class IosShell(core.ShellBase):
             kw("exit", "Exit from the EXEC", self.logout),
             kw("logout", "Exit from the EXEC", self.logout),
             self._show_tree(False),
+            *self._common_exec(),
         )
 
     def _priv_tree(self):
         return core.Node("", "").add(
             kw("configure", "Enter configuration mode", self.configure,
                kw("terminal", "Configure from the terminal", self.configure),
-               kw("confirm", "Keep the last 'commit confirmed'", self.confirm_cmd)),
+               kw("confirm", "Keep the last 'commit confirmed'", self.confirm_cmd),
+               kw("revert", "Roll back the pending 'commit confirmed' now", None,
+                  kw("now", "Revert now", self.revert_now)),
+               kw("replace", "Replace the running-config with a new config file",
+                  None, arg("line", "", self.not_here(
+                      "a whole-config replace would bypass the confirm safety net; "
+                      "restore backups in Diagnostics > Backup & Restore.")))),
             kw("commit", "Apply staged changes to pfSense", self.commit_cmd,
                kw("confirmed", "Roll back automatically unless confirmed",
                   None, arg("num:1-60", "Minutes to wait for 'confirm'", self.commit_cmd))),
             kw("rollback", "Undo the last commit on this firewall", self.rollback_cmd),
             kw("write", "Write running configuration to memory", self.write_mem,
-               kw("memory", "Write to NV memory", self.write_mem)),
+               kw("memory", "Write to NV memory", self.write_mem),
+               kw("terminal", "Write to terminal", self.show_run),
+               kw("erase", "Erase NV memory", self.not_here(
+                   "that is a factory reset; do it from the pfSense console menu."))),
             kw("copy", "Copy from one file to another", None,
                kw("running-config", "Copy from current system configuration", None,
-                  kw("startup-config", "Copy to startup configuration", self.write_mem))),
+                  kw("startup-config", "Copy to startup configuration", self.write_mem),
+                  arg("word", "file:<path> on this computer", self.copy_run_file)),
+               kw("startup-config", "Copy from startup configuration", None,
+                  kw("running-config", "Update (merge with) current system configuration",
+                     lambda v, k: self.p("% pfSense has one configuration; nothing to copy.")))),
             kw("clear", "Reset functions", None,
                kw("pending", "Discard all staged changes", self.clear_pending)),
+            kw("reload", "Halt and perform a cold restart", self.reload),
+            kw("dir", "List files on a filesystem", self.not_here("pfSense has no IOS file systems; use 'copy running-config file:<path>'."), arg("line", "", self.not_here("pfSense has no IOS file systems; use 'copy running-config file:<path>'.")), hidden=True),
+            kw("more", "Display the contents of a file", self.not_here("there is no flash: here; use 'show running-config'."), arg("line", "", self.not_here("there is no flash: here; use 'show running-config'.")), hidden=True),
+            kw("delete", "Delete a file", self.not_here("there is no flash: here."), arg("line", "", self.not_here("there is no flash: here.")), hidden=True),
+            kw("erase", "Erase a filesystem", self.not_here("erasing the configuration is a factory reset; do that from the pfSense console."), arg("line", "", self.not_here("erasing the configuration is a factory reset; do that from the pfSense console.")), hidden=True),
+            kw("format", "Format a filesystem", self.not_here("there is no flash: here."), arg("line", "", self.not_here("there is no flash: here.")), hidden=True),
+            kw("fsck", "Fsck a filesystem", self.not_here("there is no flash: here."), arg("line", "", self.not_here("there is no flash: here.")), hidden=True),
+            kw("verify", "Verify a file", self.not_here("pfSense verifies its own packages."), arg("line", "", self.not_here("pfSense verifies its own packages.")), hidden=True),
+            kw("squeeze", "Squeeze a filesystem", self.not_here("there is no flash: here."), arg("line", "", self.not_here("there is no flash: here.")), hidden=True),
+            kw("undelete", "Undelete a file", self.not_here("there is no flash: here."), arg("line", "", self.not_here("there is no flash: here.")), hidden=True),
+            kw("mkdir", "Create new directory", self.not_here("there is no flash: here."), arg("line", "", self.not_here("there is no flash: here.")), hidden=True),
+            kw("rmdir", "Remove existing directory", self.not_here("there is no flash: here."), arg("line", "", self.not_here("there is no flash: here.")), hidden=True),
+            kw("cd", "Change current directory", self.not_here("there is no flash: here."), arg("line", "", self.not_here("there is no flash: here.")), hidden=True),
+            kw("pwd", "Display current working directory", self.not_here("there is no flash: here."), arg("line", "", self.not_here("there is no flash: here.")), hidden=True),
+            kw("setup", "Run the SETUP command facility", self.not_here("use the pfSense setup wizard in the GUI."), arg("line", "", self.not_here("use the pfSense setup wizard in the GUI.")), hidden=True),
+            kw("send", "Send a message to other tty lines", self.not_here("there are no other tty lines."), arg("line", "", self.not_here("there are no other tty lines.")), hidden=True),
+            kw("test", "Test subsystems, memory, and interfaces", self.not_here("use 'ping' and 'traceroute'."), arg("line", "", self.not_here("use 'ping' and 'traceroute'.")), hidden=True),
+            kw("upgrade", "Upgrade software", self.not_here("update pfSense from System > Update in the GUI."), arg("line", "", self.not_here("update pfSense from System > Update in the GUI.")), hidden=True),
+            kw("debug", "Debugging functions", self.not_here("pfSense has no debug switches through its API; see 'show logging'."), arg("line", "", self.not_here("pfSense has no debug switches through its API; see 'show logging'.")), hidden=True),
+            kw("archive", "Manage archive files", self.not_here("pfSense keeps its own configuration history: 'show archive'."), arg("line", "", self.not_here("pfSense keeps its own configuration history: 'show archive'.")), hidden=True),
+            kw("monitor", "Monitoring different system events", self.not_here("use Diagnostics > Packet Capture in the GUI."), arg("line", "", self.not_here("use Diagnostics > Packet Capture in the GUI.")), hidden=True),
+            kw("disconnect", "Disconnect an existing network connection", self.not_here("there are no outgoing sessions."), arg("line", "", self.not_here("there are no outgoing sessions.")), hidden=True),
             kw("disable", "Turn off privileged commands", self.disable),
             kw("enable", "Turn on privileged commands", lambda v, k: None),
             kw("exit", "Exit from the EXEC", self.logout),
             kw("logout", "Exit from the EXEC", self.logout),
             self._show_tree(True),
+            *self._common_exec(),
         )
 
     def _config_tree(self):
@@ -671,6 +850,13 @@ class IosShell(core.ShellBase):
                                    arg("line", "Name of the next hop", self.route_add))))))
         ip = kw("ip", "Global IP configuration subcommands", None,
                 route,
+                kw("domain-name", "Define the default domain name", None,
+                   arg("word", "Default domain name", self.cfg_domain)),
+                kw("domain", "IP DNS Resolver", None,
+                   kw("name", "Define the default domain name", None,
+                      arg("word", "Default domain name", self.cfg_domain))),
+                kw("name-server", "Specify address of name server to use", None,
+                   arg("ip", "Domain server IP address (maximum 4)", self.cfg_ns, arg("ip", "Domain server IP address (maximum 4)", self.cfg_ns, arg("ip", "Domain server IP address (maximum 4)", self.cfg_ns, arg("ip", "Domain server IP address (maximum 4)", self.cfg_ns))))),
                 kw("access-list", "Named access list", None,
                    kw("extended", "Extended Access List", None,
                       arg("word", "Access-list name", self.named_acl)),
@@ -689,11 +875,80 @@ class IosShell(core.ShellBase):
                       kw("standard", "Standard Access List", None,
                          arg("word", "Access-list name", self.acl_del)))),
                 kw("access-list", "Add an access list entry", None,
-                   arg("num:1-199", "Access list number", self.acl_del)))
+                   arg("num:1-199", "Access list number", self.acl_del)),
+                kw("hostname", "Set system's network name", self.cfg_hostname),
+                kw("ntp", "Configure NTP", None,
+                   kw("server", "Configure NTP server", None,
+                      arg("word", "IP address or hostname of peer", self.cfg_ntp))),
+                kw("logging", "Modify message logging facilities", None,
+                   kw("host", "Set syslog server IP address and parameters", None,
+                      arg("word", "IP address or hostname of the logging host", self.cfg_loghost)),
+                   arg("ip", "IP address of the logging host", self.cfg_loghost)),
+                kw("clock", "Configure time-of-day clock", None,
+                   kw("timezone", "Configure time zone", self.cfg_tz)),
+                kw("alias", "Create command alias", None,
+                   kw("exec", "Exec mode", None,
+                      arg("word", "Alias name", lambda v, k: self.cfg_alias(v + [""], k)))))
+        noip = next(c for c in no.children if c.word == "ip")
+        noip.add(
+            kw("domain-name", "Define the default domain name", self.cfg_domain),
+            kw("domain", "IP DNS Resolver", None,
+               kw("name", "Define the default domain name", self.cfg_domain)),
+            kw("name-server", "Specify address of name server to use", self.cfg_ns,
+               arg("ip", "Domain server IP address (maximum 4)", self.cfg_ns, arg("ip", "Domain server IP address (maximum 4)", self.cfg_ns, arg("ip", "Domain server IP address (maximum 4)", self.cfg_ns, arg("ip", "Domain server IP address (maximum 4)", self.cfg_ns))))))
+        clock_tz = arg("word", "Name of time zone (MST, or a named zone like America/Denver)",
+                       self.cfg_tz, arg("word", "Hours offset from UTC", self.cfg_tz,
+                                        arg("num:0-59", "Minutes offset from UTC", self.cfg_tz)))
         return core.Node("", "").add(
             kw("interface", "Select an interface to configure", None,
                arg("word", "Interface name (pfSense name, id or port)", self.interface)),
             ip, acl, no,
+            kw("hostname", "Set system's network name", None,
+               arg("word", "This system's network name", self.cfg_hostname)),
+            kw("ntp", "Configure NTP", None,
+               kw("server", "Configure NTP server", None,
+                  arg("word", "IP address or hostname of peer", self.cfg_ntp,
+                      kw("prefer", "Prefer this peer when possible", self.cfg_ntp)))),
+            kw("logging", "Modify message logging facilities", None,
+               kw("host", "Set syslog server IP address and parameters", None,
+                  arg("word", "IP address or hostname of the logging host", self.cfg_loghost)),
+               arg("ip", "IP address of the logging host", self.cfg_loghost)),
+            kw("clock", "Configure time-of-day clock", None,
+               kw("timezone", "Configure time zone", None, clock_tz),
+               kw("set", "Set the time and date", self.clock_set,
+                  arg("line", "", self.clock_set))),
+            kw("line", "Configure a terminal line", None,
+               kw("console", "Primary terminal line", None,
+                  arg("num:0-0", "First Line number", self.cfg_line)),
+               kw("vty", "Virtual terminal", None,
+                  arg("num:0-15", "First Line number", self.cfg_line,
+                      arg("num:0-15", "Last Line number", self.cfg_line)))),
+            kw("alias", "Create command alias", None,
+               kw("exec", "Exec mode", None,
+                  arg("word", "Alias name", None,
+                      arg("line", "The command this alias stands for", self.cfg_alias)))),
+            kw("banner", "Define a login banner", self.not_here("pfSense has no login banner setting in its API."), arg("line", "", self.not_here("pfSense has no login banner setting in its API.")), hidden=True),
+            kw("boot", "Modify system boot parameters", self.not_here("pfSense boots from its own loader."), arg("line", "", self.not_here("pfSense boots from its own loader.")), hidden=True),
+            kw("config-register", "Define the configuration register", self.not_here("there is no configuration register."), arg("line", "", self.not_here("there is no configuration register.")), hidden=True),
+            kw("service", "Modify use of network based services", self.not_here("pfSense services are set in the GUI (Services menu)."), arg("line", "", self.not_here("pfSense services are set in the GUI (Services menu).")), hidden=True),
+            kw("scheduler", "Scheduler parameters", self.not_here("not an IOS kernel."), arg("line", "", self.not_here("not an IOS kernel.")), hidden=True),
+            kw("memory", "Configure memory management", self.not_here("FreeBSD manages memory itself."), arg("line", "", self.not_here("FreeBSD manages memory itself.")), hidden=True),
+            kw("microcode", "Configure microcode download", self.not_here("there is no microcode."), arg("line", "", self.not_here("there is no microcode.")), hidden=True),
+            kw("diagnostic", "Configure diagnostic attributes", self.not_here("not available."), arg("line", "", self.not_here("not available.")), hidden=True),
+            kw("hw-module", "Control of individual components", self.not_here("not available."), arg("line", "", self.not_here("not available.")), hidden=True),
+            kw("file", "Adjust file system parameters", self.not_here("there is no flash: here."), arg("line", "", self.not_here("there is no flash: here.")), hidden=True),
+            kw("parser", "Configure parser", self.not_here("this CLI's parser has no settings."), arg("line", "", self.not_here("this CLI's parser has no settings.")), hidden=True),
+            kw("menu", "Define a user-interface menu", self.not_here("not available."), arg("line", "", self.not_here("not available.")), hidden=True),
+            kw("macro", "Macro configuration", self.not_here("use 'alias exec'."), arg("line", "", self.not_here("use 'alias exec'.")), hidden=True),
+            kw("errdisable", "Error disable", self.not_here("pfSense has no err-disable state."), arg("line", "", self.not_here("pfSense has no err-disable state.")), hidden=True),
+            kw("downward-compatible-config", "Generate a configuration compatible with older software", self.not_here("not available."), arg("line", "", self.not_here("not available.")), hidden=True),
+            kw("define", "Interface range macro definition", self.not_here("configure interfaces one at a time."), arg("line", "", self.not_here("configure interfaces one at a time.")), hidden=True),
+            kw("default", "Set a command to its defaults", self.not_here("use the 'no' form of the command."), arg("line", "", self.not_here("use the 'no' form of the command.")), hidden=True),
+            kw("prompt", "Set system's prompt", self.not_here("the prompt follows the pfSense hostname."), arg("line", "", self.not_here("the prompt follows the pfSense hostname.")), hidden=True),
+            kw("archive", "Archive the configuration", self.cfg_archive, arg("line", "", self.cfg_archive), hidden=True),
+            kw("username", "Establish User Name Authentication", self.not_here("manage users in System > User Manager."), arg("line", "", self.not_here("manage users in System > User Manager.")), hidden=True),
+            kw("enable", "Modify enable password parameters", self.not_here("privileged mode is protected by the API key."), arg("line", "", self.not_here("privileged mode is protected by the API key.")), hidden=True),
+            kw("snmp-server", "Modify SNMP engine parameters", self.not_here("set SNMP in Services > SNMP."), arg("line", "", self.not_here("set SNMP in Services > SNMP.")), hidden=True),
             kw("end", "Exit from configure mode", self.end),
             kw("exit", "Exit from configure mode", self.exit_cfg),
             kw("do", "To run exec commands in config mode", None,
@@ -723,6 +978,30 @@ class IosShell(core.ShellBase):
             kw("interface", "Select an interface to configure", None,
                arg("word", "Interface name", self.interface)),
             kw("exit", "Exit from interface configuration mode", self.exit_cfg),
+            kw("end", "Exit from configure mode", self.end),
+            kw("do", "To run exec commands in config mode", None, arg("line", "Exec command")),
+        )
+
+    def _line_tree(self):
+        return core.Node("", "").add(
+            kw("exec-timeout", "Set the EXEC timeout", None,
+               arg("num:0-35791", "Timeout in minutes (0 = never)", self.line_exec_timeout,
+                   arg("num:0-2147483", "Timeout in seconds", self.line_exec_timeout))),
+            kw("length", "Set number of lines on a screen", None,
+               arg("num:0-512", "Number of lines on screen (0 for no pausing)", self.line_length)),
+            kw("width", "Set width of the display terminal", None,
+               arg("num:0-512", "Number of characters on a screen line", self.line_width)),
+            kw("history", "Enable and control the command history function", self.line_history,
+               kw("size", "Set history buffer size", None,
+                  arg("num:0-256", "Size of history buffer", self.line_history))),
+            kw("logging", "Modify message logging facilities", None,
+               kw("synchronous", "Synchronized message output", self.line_noop)),
+            kw("no", "Negate a command or set its defaults", None,
+               kw("exec-timeout", "Set the EXEC timeout", self.line_exec_timeout),
+               kw("length", "Set number of lines on a screen", self.line_length),
+               kw("width", "Set width of the display terminal", self.line_width),
+               kw("history", "Enable and control the command history function", self.line_history)),
+            kw("exit", "Exit from line configuration mode", self.exit_cfg),
             kw("end", "Exit from configure mode", self.end),
             kw("do", "To run exec commands in config mode", None, arg("line", "Exec command")),
         )
@@ -796,16 +1075,25 @@ class IosShell(core.ShellBase):
     def show_version(self, v, k):
         self.refresh()
         self.p(f"pfSense Software, Version {self.live['version']}")
+        s = self._system()
+        if s:
+            self.p(f"{self.host} uptime is {s.get('uptime', 'unknown')}")
+            self.p(f"{s.get('platform') or 'pfSense'} with {s.get('cpu_model') or 'unknown CPU'} "
+                   f"({s.get('cpu_count', '?')} CPU(s)), memory {s.get('mem_usage', '?')}% used")
         self.p(f"ios-pfsense {VERSION}, managing {self.host} through the pfSense REST API "
                f"({self.backend.label})")
         self.p(f"{len(self.live['interfaces'])} interfaces, {len(self.live['rules'])} firewall rules, "
                f"{len(self.live['routes'])} static routes")
 
     def show_clock(self, v, k):
-        self.p(dt.datetime.now().astimezone().strftime("*%H:%M:%S.000 %Z %a %b %d %Y"))
+        self.p(dt.datetime.now().astimezone().strftime("%H:%M:%S.000 %Z %a %b %d %Y"))
+        if k and k[-1] == "detail":
+            ntp = self.live["settings"].get("ntp")
+            self.p("Time source is NTP" if ntp else "No time source")
+            self.p("(the time shown is this computer's; pfSense keeps its own from NTP)")
 
     def show_history(self, v, k):
-        for h in self.reader.history[-20:]:
+        for h in self.reader.history[-max(self.reader.history_size, 1):]:
             self.p("  " + h)
 
     def _iface_ip(self, it):
@@ -937,8 +1225,18 @@ class IosShell(core.ShellBase):
     def show_run(self, v, k):
         self.refresh()
         m = ios_model(self.live)
+        st = m["settings"]
         out = ["!", f"! pfSense {self.live['version']}, read through the REST API", "!",
-               f"hostname {self.host}", "!"]
+               f"hostname {self.host}"]
+        tz = (st.get("timezone") or {}).get("timezone")
+        if tz:
+            out.append(f"clock timezone {tz}")
+        dom = (st.get("hostname") or {}).get("domain")
+        if dom:
+            out.append(f"ip domain name {dom}")
+        for ns in ((st.get("dns") or {}).get("dnsserver") or []):
+            out.append(f"ip name-server {ns}")
+        out.append("!")
         for iid, it in m["interfaces"].items():
             out.append(f"interface {it['name']}")
             out.append(f" ! pfSense {iid} on {it['hwif']}")
@@ -979,6 +1277,30 @@ class IosShell(core.ShellBase):
                         out.append(f" remark {ent['remark']}")
                     out.append(f" {seq} {fmt_entry(ent['action'], ent['entry'], std)}")
             out.append("!")
+        lg = st.get("logs") or {}
+        if lg.get("enableremotelogging"):
+            for x in ("remoteserver", "remoteserver2", "remoteserver3"):
+                if lg.get(x):
+                    out.append(f"logging host {lg[x]}")
+            out.append("!")
+        for t in st.get("ntp") or []:
+            out.append(f"ntp server {t['timeserver']}" + (" prefer" if t.get("prefer") else ""))
+        if st.get("ntp"):
+            out.append("!")
+        ln = self.prefs["line"]
+        if ln:
+            out.append("line vty 0 4")
+            out.append(" ! kept on this computer, not on the firewall")
+            if "exec_timeout" in ln:
+                out.append(f" exec-timeout {ln['exec_timeout'] // 60} {ln['exec_timeout'] % 60}")
+            for key in ("length", "width"):
+                if key in ln:
+                    out.append(f" {key} {ln[key]}")
+            if "history" in ln:
+                out.append(f" history size {ln['history']}")
+            out.append("!")
+        for n, c in sorted(self.prefs["aliases"].items()):
+            out.append(f"alias exec {n} {c}")
         out += ["! Rules made in the pfSense GUI are not shown here; see 'show access-lists'.",
                 "!", "end"]
         text = "\n".join(out)
@@ -1080,7 +1402,7 @@ class IosShell(core.ShellBase):
                 if gui:
                     self.p(f"  ! {len(gui)} pfSense GUI rule(s) on {cand['interfaces'][iid]['name']} "
                            f"will sit below the implicit deny of {name} and stop matching.")
-        if not ask("Proceed with commit? [confirm]"):
+        if not self.ask("Proceed with commit? [confirm]"):
             self.p("% Commit cancelled. Changes are still staged.")
             return
         if self.committer.commit(actions, self.op_lines, confirm_minutes=minutes):
@@ -1107,7 +1429,7 @@ class IosShell(core.ShellBase):
         self.p(f"Last commit {e['id']} by {e['user']} at {e['time']}:")
         for c in e["commands"]:
             self.p("  " + c)
-        if not ask("Undo it? [confirm]"):
+        if not self.ask("Undo it? [confirm]"):
             return
         self.committer.rollback(e["id"])
         self.refresh()
@@ -1234,6 +1556,477 @@ class IosShell(core.ShellBase):
         self.p(f"% The pfSense rules for {name} on this interface will be removed on commit.")
         self.stage({"kind": "unbind", "iface": self.cur_if, "name": name},
                    f"no ip access-group {name} in")
+
+    # -- local preferences (line settings and aliases live on this computer) --
+    def _load_prefs(self):
+        try:
+            with open(PREFS_FILE, encoding="utf-8") as f:
+                self.prefs = json.load(f)
+        except (OSError, ValueError):
+            self.prefs = {}
+        self.prefs.setdefault("aliases", {})
+        self.prefs.setdefault("line", {})
+        ln = self.prefs["line"]
+        self.reader.idle_timeout = int(ln.get("exec_timeout", 0))
+        self.reader.history_size = int(ln.get("history", 20))
+        self.term_length = int(ln.get("length", 24))
+        self.term_width = int(ln.get("width", 80))
+
+    def _save_prefs(self):
+        os.makedirs(os.path.dirname(PREFS_FILE), exist_ok=True)
+        with open(PREFS_FILE, "w", encoding="utf-8") as f:
+            json.dump(self.prefs, f, indent=1)
+
+    def _aliases(self):
+        a = dict(DEFAULT_ALIASES)
+        a.update(self.prefs["aliases"])
+        return a
+
+    # -- terminal (session only, like IOS) ---------------------------------
+    def term_length_cmd(self, v, k):
+        self.term_length = 0 if "no" in k else int(v[0])
+
+    def term_width_cmd(self, v, k):
+        self.term_width = int(v[0])
+
+    def term_hist(self, v, k):
+        if v:
+            self.reader.history_size = int(v[0])
+
+    def term_nohist(self, v, k):
+        self.reader.history_size = 0
+        self.reader.history = []
+
+    def show_terminal(self, v, k):
+        ln = self.prefs["line"]
+        to = self.reader.idle_timeout
+        self.p(f"Line 0, Location: \"{core.getpass.getuser()}\", Type: \"{os.environ.get('TERM', 'console')}\"")
+        self.p(f"Length: {self.term_length} lines, Width: {self.term_width} columns")
+        self.p("Idle EXEC timeout: " + ("never" if not to else
+                                         f"{to // 60} minute(s) {to % 60} second(s)"))
+        self.p(f"History is {'enabled' if self.reader.history_size else 'disabled'}, "
+               f"history size is {self.reader.history_size}.")
+        self.p(f"Saved line settings (line vty): {ln or 'defaults'}")
+        self.p(f"Firewall: {self.host} through {self.backend.label}")
+
+    # -- help / aliases -----------------------------------------------------
+    def help_cmd(self, v, k):
+        self.p("Help may be requested at any point in a command by entering")
+        self.p("a question mark '?'.  If nothing matches, the help list will")
+        self.p("be empty and you must backup until entering a '?' shows the")
+        self.p("available options.")
+        self.p("Two styles of help are provided:")
+        self.p("1. Full help is available when you are ready to enter a")
+        self.p("   command argument (e.g. 'show ?') and describes each possible")
+        self.p("   argument.")
+        self.p("2. Partial help is provided when an abbreviated argument is entered")
+        self.p("   and you want to know what arguments match the input")
+        self.p("   (e.g. 'show pr?'.)")
+        self.p("Tab completes a keyword. Changes are staged until 'commit' or 'write memory'.")
+
+    def show_aliases(self, v, k):
+        self.p("Exec mode aliases:")
+        for n, c in sorted(self._aliases().items()):
+            self.p(f"  {n:<20}{c}")
+
+    def cfg_alias(self, v, k):
+        name, cmd = v[0], v[1]
+        if "no" in k:
+            if self.prefs["aliases"].pop(name, None) is None:
+                raise CliError(f"% No alias {name}")
+        else:
+            self.prefs["aliases"][name] = cmd
+        self._save_prefs()
+
+    def show_debugging(self, v, k):
+        self.p("pfSense has no debug switches through the REST API; nothing is being debugged.")
+
+    # -- line configuration (saved on this computer) -------------------------
+    def cfg_line(self, v, k):
+        self.mode = "config-line"
+
+    def line_exec_timeout(self, v, k):
+        if "no" in k:
+            secs = 10 * 60
+        else:
+            secs = int(v[0]) * 60 + (int(v[1]) if len(v) > 1 else 0)
+        self.prefs["line"]["exec_timeout"] = secs
+        self.reader.idle_timeout = secs
+        self._save_prefs()
+
+    def line_length(self, v, k):
+        n = 24 if "no" in k else int(v[0])
+        self.prefs["line"]["length"] = self.term_length = n
+        self._save_prefs()
+
+    def line_width(self, v, k):
+        n = 80 if "no" in k else int(v[0])
+        self.prefs["line"]["width"] = self.term_width = n
+        self._save_prefs()
+
+    def line_history(self, v, k):
+        n = 0 if "no" in k else (int(v[0]) if v else 20)
+        self.prefs["line"]["history"] = self.reader.history_size = n
+        self._save_prefs()
+
+    def line_noop(self, v, k):
+        self.p("% Accepted. (This CLI already redraws your line after messages.)")
+
+    # -- system settings (staged, applied on commit) -------------------------
+    def cfg_hostname(self, v, k):
+        name = "pfSense" if "no" in k else v[0]
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", name):
+            raise CliError("% Invalid hostname: use letters, digits and '-' (no dots); "
+                           "set the domain with 'ip domain-name'.")
+        self.stage({"kind": "set", "key": "hostname", "field": "hostname", "value": name},
+                   "no hostname" if "no" in k else f"hostname {name}")
+
+    def cfg_domain(self, v, k):
+        dom = v[0] if v else "home.arpa"
+        if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", dom):
+            raise CliError("% Invalid domain name")
+        self.stage({"kind": "set", "key": "hostname", "field": "domain", "value": dom},
+                   "no ip domain-name" if "no" in k else f"ip domain-name {dom}")
+
+    def cfg_ns(self, v, k):
+        if "no" in k:
+            self.stage({"kind": "ns_del", "servers": list(v)},
+                       "no ip name-server" + "".join(f" {x}" for x in v))
+        else:
+            self.stage({"kind": "ns_add", "servers": list(v)},
+                       "ip name-server " + " ".join(v))
+
+    def cfg_ntp(self, v, k):
+        host = v[0]
+        if not HOST_RE.fullmatch(host):
+            raise CliError("% Invalid NTP server address")
+        if "no" in k:
+            self.stage({"kind": "ntp_del", "server": host}, f"no ntp server {host}")
+        else:
+            self.stage({"kind": "ntp_add", "server": host, "prefer": "prefer" in k},
+                       f"ntp server {host}" + (" prefer" if "prefer" in k else ""))
+
+    def cfg_loghost(self, v, k):
+        host = v[0]
+        if not HOST_RE.fullmatch(host):
+            raise CliError("% Invalid logging host")
+        word = "logging host " if "host" in k else "logging "
+        if "no" in k:
+            self.stage({"kind": "log_del", "server": host}, f"no {word}{host}")
+        else:
+            self.stage({"kind": "log_add", "server": host}, f"{word}{host}")
+
+    def cfg_tz(self, v, k):
+        if "no" in k:
+            tz = "Etc/UTC"
+        elif "/" in v[0] or v[0].upper() == "UTC" and len(v) == 1:
+            tz = "Etc/UTC" if v[0].upper() == "UTC" else v[0]
+        elif len(v) >= 2:
+            try:
+                hrs = int(v[1])
+            except ValueError:
+                raise CliError("% Hours offset must be a number from -23 to 23")
+            mins = int(v[2]) if len(v) > 2 else 0
+            if mins:
+                raise CliError("% pfSense needs a named time zone for offsets with minutes: "
+                               "use for example 'clock timezone Asia/Kolkata'.")
+            if not -14 <= hrs <= 12:
+                raise CliError("% Hours offset must be from -14 to 12")
+            tz = "Etc/UTC" if hrs == 0 else f"Etc/GMT{'+' if hrs < 0 else '-'}{abs(hrs)}"
+            self.p(f"% pfSense will use {tz} ({v[0]} {hrs:+d}). For daylight saving, use a "
+                   f"named zone such as America/Denver.")
+        else:
+            raise CliError("% Give the hours offset (clock timezone MST -7) or a named zone "
+                           "(clock timezone America/Denver).")
+        self.stage({"kind": "set", "key": "timezone", "field": "timezone", "value": tz},
+                   "no clock timezone" if "no" in k else "clock timezone " + " ".join(v))
+
+    def cfg_archive(self, v, k):
+        self.p("% Every commit is archived already: see 'show archive log config all' and "
+               "'show archive' (pfSense configuration history).")
+
+    def clock_set(self, v, k):
+        raise CliError("% pfSense sets its clock from NTP. Use 'ntp server <address>' instead.")
+
+    # -- exec diagnostics ----------------------------------------------------
+    def _src_ip(self, src):
+        if parse_ip(src):
+            return src
+        m = ios_model(self.live)
+        it = m["interfaces"][find_iface(m, src)]
+        ip, _ = self._iface_ip(it)
+        if not ip:
+            raise CliError(f"% {it['name']} has no IPv4 address")
+        return ip
+
+    def ping(self, v, k):
+        host = v[0]
+        if not HOST_RE.fullmatch(host):
+            raise CliError("% Unrecognized host or address.")
+        opts = dict(zip([w for w in k if w in ("repeat", "source")], v[1:]))
+        n = int(opts.get("repeat", 5))
+        body = {"host": host, "count": n}
+        if "source" in opts:
+            body["source_address"] = self._src_ip(opts["source"])
+        self.p("Type escape sequence to abort.")
+        self.p(f"Sending {n}, 56-byte ICMP Echos to {host}, timeout is 2 seconds:")
+        if "source" in opts:
+            self.p(f"Packet sent with a source address of {body['source_address']}")
+        self.flush()
+        d = self.backend.post("diagnostics/ping", body, timeout=n * 3 + 15) or {}
+        out = d.get("output") or ""
+        got = {int(m.group(1)) for m in re.finditer(r"icmp_seq=(\d+)", out)}
+        self.p("".join("!" if i in got else "." for i in range(n)))
+        pct = 100 * len(got) // n if n else 0
+        line = f"Success rate is {pct} percent ({len(got)}/{n})"
+        rt = re.search(r"= ([\d.]+)/([\d.]+)/([\d.]+)", out)
+        if rt and got:
+            line += ", round-trip min/avg/max = " + "/".join(
+                str(round(float(x))) for x in rt.groups()) + " ms"
+        self.p(line)
+
+    def traceroute(self, v, k):
+        host = v[0]
+        if not HOST_RE.fullmatch(host):
+            raise CliError("% Unrecognized host or address.")
+        self.p("Type escape sequence to abort.")
+        self.p(f"Tracing the route to {host}")
+        self.p("")
+        self.flush()
+        d = self.backend.post("diagnostics/command_prompt",
+                              {"command": f"traceroute -I -n -w 1 -q 3 -m 15 {host}"}, timeout=90) or {}
+        for l in (d.get("output") or "").splitlines()[1:]:
+            m = re.match(r"\s*(\d+)\s+(.*)$", l)
+            if not m:
+                continue
+            hop, rest = m.groups()
+            addr = re.search(r"\d+\.\d+\.\d+\.\d+", rest)
+            times = [f"{round(float(t))} msec" for t in re.findall(r"([\d.]+) ms", rest)]
+            stars = ["*"] * rest.count("*")
+            self.p(f"  {hop:>2} {addr.group() + ' ' if addr else ''}{' '.join(times + stars)}")
+
+    def reload(self, v, k):
+        if self.ops:
+            self.p(f"% {len(self.ops)} staged change(s) are not committed and will be lost.")
+        if self.committer.pending_id:
+            raise CliError("% A commit is waiting for confirmation. 'configure confirm' or "
+                           "'rollback' first.")
+        if not self.ask(f"Proceed with reload of {self.host}? [confirm]", default="n"):
+            return
+        self.backend.post("diagnostics/reboot", {})
+        core.audit(self.tool, self.backend.label, "reload")
+        self.p(f"% {self.host} is rebooting. This session ends now.")
+        self.running = False
+
+    def revert_now(self, v, k):
+        if not self.committer.pending_id:
+            self.p("% No commit is waiting for confirmation.")
+            return
+        self.committer.rollback(self.committer.pending_id, reason="configure revert now")
+        self.refresh()
+        self.base = ios_model(self.live)
+        self.cand = replay(self.base, self.ops) if self.ops else copy.deepcopy(self.base)
+
+    def copy_run_file(self, v, k):
+        path = v[0]
+        if path.lower().startswith("file:"):
+            path = path[5:]
+        path = os.path.expanduser(path)
+        self.capture = []
+        try:
+            self.show_run([], [])
+        finally:
+            lines, self.capture = self.capture, None
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except OSError as e:
+            raise CliError(f"%Error opening {path} ({e.strerror})")
+        self.p(f"{sum(len(l) + 1 for l in lines)} bytes copied to {path}")
+
+    # -- more show commands -------------------------------------------------
+    def _system(self):
+        try:
+            return self.backend.get("status/system") or {}
+        except core.ApiError:
+            return {}
+
+    def show_processes(self, v, k):
+        s = self._system()
+        la = s.get("cpu_load_avg") or []
+        self.p(f"CPU utilization for five seconds: {s.get('cpu_usage', '?')}%; "
+               f"load average {', '.join(str(x) for x in la)} (1, 5, 15 minutes); "
+               f"{s.get('cpu_count', '?')} CPU(s)")
+        if k and k[-1] == "memory":
+            return self.show_memory(v, k)
+        self.p("")
+        self.p(f" {'Service':<22}{'Enabled':<9}{'Status':<9}Description")
+        for svc in self.backend.get("status/services") or []:
+            self.p(f" {svc.get('name', '')[:21]:<22}{'yes' if svc.get('enabled') else 'no':<9}"
+                   f"{'running' if svc.get('status') else 'stopped':<9}{svc.get('description', '')}")
+
+    def show_memory(self, v, k):
+        s = self._system()
+        self.p(f"Memory in use: {s.get('mem_usage', '?')}%   Swap in use: {s.get('swap_usage', '?')}%   "
+               f"Disk in use: {s.get('disk_usage', '?')}%")
+        self.p("(pfSense reports percentages; per-pool detail is not available through its API.)")
+
+    def show_environment(self, v, k):
+        s = self._system()
+        t = s.get("temp_c")
+        self.p(f"Temperature: {f'{t} C' if t is not None else 'no sensor reported'}")
+        self.p(f"CPU: {s.get('cpu_usage', '?')}%   Memory: {s.get('mem_usage', '?')}%")
+
+    def show_inventory(self, v, k):
+        s = self._system()
+        self.p(f'NAME: "Chassis", DESCR: "{s.get("platform") or "pfSense"}"')
+        self.p(f'PID: pfSense {self.live["version"]:<14}, VID: , SN: {s.get("serial") or "n/a"}')
+        self.p("")
+        self.p(f'NAME: "CPU", DESCR: "{s.get("cpu_model") or "unknown"} x{s.get("cpu_count", "?")}"')
+        for it in self.live["interfaces"].values():
+            self.p("")
+            self.p(f'NAME: "{it["name"]}", DESCR: "port {it["hwif"]}"'
+                   + (f', MAC: {it["mac"]}' if it["mac"] else ""))
+
+    def show_protocols(self, v, k):
+        self.refresh()
+        self.p("Global values:")
+        self.p("  Internet Protocol routing is enabled")
+        for it in self.live["interfaces"].values():
+            up = it["enable"] and it["status"] == "up"
+            st = "administratively down" if not it["enable"] else ("up" if up else "down")
+            self.p(f"{it['name']} is {st}, line protocol is {'up' if up else 'down'}")
+            ip, pfx = self._iface_ip(it)
+            if ip and pfx:
+                self.p(f"  Internet address is {ip}/{pfx}")
+
+    def show_users(self, v, k):
+        self.p("    Line       User       Host(s)              Idle       Location")
+        self.p(f"*  0 con 0     {core.getpass.getuser()[:10]:<11}{self.host[:20]:<21}00:00:00   "
+               f"{self.backend.label}")
+
+    def show_arp(self, v, k):
+        self.p(f"{'Protocol':<10}{'Address':<17}{'Age (min)':<11}{'Hardware Addr':<16}"
+               f"{'Type':<7}Interface")
+        for e in self.backend.get("diagnostics/arp_table") or []:
+            mac = (e.get("mac_address") or "").replace(":", "").lower()
+            mac = ".".join(mac[i:i + 4] for i in (0, 4, 8)) if len(mac) == 12 else mac
+            m = re.search(r"(\d+) seconds", e.get("expires") or "")
+            age = "-" if e.get("permanent") or not m else str(max(0, (1200 - int(m.group(1))) // 60))
+            self.p(f"{'Internet':<10}{e.get('ip_address', ''):<17}{age:>9}  {mac:<16}"
+                   f"{'ARPA':<7}{e.get('interface', '')}")
+
+    def show_hosts(self, v, k):
+        st = self.live["settings"]
+        dom = (st.get("hostname") or {}).get("domain")
+        self.p(f"Default domain is {dom or 'not set'}")
+        self.p("Name/address lookup uses domain service")
+        ns = ((st.get("dns") or {}).get("dnsserver")) or []
+        self.p(f"Name servers are {', '.join(ns) if ns else 'not set (pfSense uses its resolver)'}")
+        self.p("")
+        self.p("Codes: s - static (pfSense DNS Resolver host overrides)")
+        self.p(f"{'Host':<32}{'Flags':<8}Address(es)")
+        try:
+            for h in self.backend.get("services/dns_resolver/host_overrides") or []:
+                ips = h.get("ip") or []
+                ips = ips if isinstance(ips, list) else [ips]
+                name = f"{h.get('host')}.{h.get('domain')}"
+                self.p(f"{name[:31]:<32}{'(s)':<8}{' '.join(ips)}")
+        except core.ApiError:
+            pass
+
+    def _ntpq(self):
+        try:
+            d = self.backend.post("diagnostics/command_prompt", {"command": "ntpq -pn"}, timeout=30)
+            return [l for l in (d or {}).get("output", "").splitlines()
+                    if l and not l.startswith(("=", "     remote"))]
+        except core.ApiError:
+            return None
+
+    def show_ntp_assoc(self, v, k):
+        rows = self._ntpq()
+        if rows is None:
+            self.p("% The NTP daemon could not be asked; configured servers:")
+            for t in self.live["settings"].get("ntp") or []:
+                self.p(f"  {t['timeserver']}{' (prefer)' if t.get('prefer') else ''}")
+            return
+        self.p(f"  {'address':<17}{'ref clock':<16}{'st':>3}{'when':>6}{'poll':>6}{'reach':>6}"
+               f"{'delay':>9}{'offset':>9}{'disp':>8}")
+        for r in rows:
+            mark, f = r[0], r[1:].split()
+            if len(f) < 10:
+                continue
+            sym = {"*": "*~", "+": "+~", "-": "-~", "x": "x~", "#": "#~"}.get(mark, " ~")
+            self.p(f"{sym}{f[0][:16]:<17}{f[1][:15]:<16}{f[2]:>3}{f[4]:>6}{f[5]:>6}{f[6]:>6}"
+                   f"{f[7]:>9}{f[8]:>9}{f[9]:>8}")
+        self.p(" * sys.peer, # selected, + candidate, - outlyer, x falseticker, ~ configured")
+
+    def show_ntp_status(self, v, k):
+        rows = self._ntpq() or []
+        peer = next((r for r in rows if r.startswith("*")), None)
+        if peer:
+            f = peer[1:].split()
+            st = int(f[2]) + 1 if f[2].isdigit() else "?"
+            self.p(f"Clock is synchronized, stratum {st}, reference is {f[0]}")
+            self.p(f"clock offset is {f[8]} msec, root delay is {f[7]} msec")
+        else:
+            self.p("Clock is unsynchronized, no reference clock")
+        tz = (self.live["settings"].get("timezone") or {}).get("timezone")
+        self.p(f"time zone {tz or 'unknown'}")
+
+    def show_logging(self, v, k):
+        ls = self.live["settings"].get("logs") or {}
+        hosts = [ls.get(x) for x in ("remoteserver", "remoteserver2", "remoteserver3") if ls.get(x)]
+        on = ls.get("enableremotelogging")
+        self.p("Syslog logging: enabled")
+        self.p("    Buffer logging: level informational (pfSense system log)")
+        if on and hosts:
+            for h in hosts:
+                self.p(f"    Logging to {h}  ({'all logs' if ls.get('logall') else 'selected logs'})")
+        else:
+            self.p("    Trap logging: disabled (no remote syslog server)")
+        self.p("")
+        self.p("Log Buffer:")
+        for e in self.backend.get("status/logs/system", {"limit": 100}) or []:
+            self.p(e.get("text", ""))
+
+    def show_archive(self, v, k):
+        revs = self.backend.get("diagnostics/config_history/revisions") or []
+        self.p(f"The pfSense configuration history holds {len(revs)} revision(s).")
+        self.p(" Archive #  Time                 Description")
+        for r in revs:
+            t = dt.datetime.fromtimestamp(int(r.get("time") or 0)).strftime("%Y-%m-%d %H:%M:%S")
+            self.p(f" {r.get('id', ''):<10} {t:<21}{(r.get('description') or '').strip()}")
+        self.p("Commits made with this CLI: 'show archive log config all'.")
+
+    def show_rollback_timer(self, v, k):
+        pid = self.committer.pending_id
+        if not pid:
+            self.p("% No Rollback Confirmed Change pending")
+            return
+        e = next((x for x in self.committer.journal() if x["id"] == pid), {})
+        self.p(f"Commit {pid} by {e.get('user', '?')} at {e.get('time', '?')} is waiting for "
+               f"'configure confirm'; it rolls back automatically if the timer runs out.")
+
+    def show_tech(self, v, k):
+        for title, fn in (("show version", self.show_version), ("show running-config", self.show_run),
+                          ("show ip interface brief", self.show_ip_int_brief),
+                          ("show ip route", self.show_ip_route),
+                          ("show access-lists", self.show_acls),
+                          ("show processes", self.show_processes),
+                          ("show logging", self.show_logging)):
+            self.p("")
+            self.p(f"------------------ {title} ------------------")
+            self.p("")
+            try:
+                fn([], [])
+            except (CliError, core.ApiError) as e:
+                self.p(f"% {e}")
+
+    def not_here(self, reason):
+        def f(v, k):
+            raise CliError(f"% Not available on pfSense: {reason}")
+        return f
 
     def _acl_name(self, name):
         for n in self.cand["acls"]:

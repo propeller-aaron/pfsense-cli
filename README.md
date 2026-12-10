@@ -95,9 +95,47 @@ The two scripts won't manage the same interface.
 | `commit confirmed N` + `configure confirm` | Commit with automatic rollback |
 | `rollback`, `show commits`, `show pending`, `clear pending` | Undo, history, staged changes, discard |
 
+System settings (staged like everything else, undone by `rollback`):
+
+| IOS | pfSense |
+|---|---|
+| `hostname NAME` | System > General: hostname |
+| `ip domain-name X`, `ip domain name X` | System > General: domain |
+| `ip name-server A.B.C.D [...]`, `no ip name-server [A.B.C.D]` | System > General: DNS servers (up to 4) |
+| `clock timezone MST -7`, `clock timezone America/Denver` | Time zone. Whole-hour offsets become `Etc/GMT±N`; use a named zone for daylight saving |
+| `ntp server HOST [prefer]`, `no ntp server HOST` | Services > NTP time servers |
+| `logging host HOST`, `logging A.B.C.D` | Status > System Logs > Settings: remote syslog (up to 3 servers, all logs) |
+
+Exec commands and views (read-only, or local to this computer):
+
+| IOS | What it does |
+|---|---|
+| `ping HOST [repeat N] [source IP\|INTERFACE]` | Ping from the firewall (Diagnostics > Ping), shown as `!!!!!` |
+| `traceroute HOST` | ICMP traceroute from the firewall, up to 15 hops |
+| `show version`, `show hardware`, `show inventory`, `show environment` | Version, uptime, platform, CPU, serial, temperature |
+| `show processes [cpu]`, `show memory` | CPU and memory use, and pfSense services with their state |
+| `show arp`, `show ip arp` | The firewall's ARP table |
+| `show hosts` | Domain, DNS servers and DNS Resolver host overrides |
+| `show ntp associations`, `show ntp status` | Live NTP peers and sync state from the firewall |
+| `show logging` | Remote syslog settings and the last 100 system log lines |
+| `show archive` | pfSense configuration history (every change, from any source) |
+| `show archive log config all`, `show archive config rollback timer` | Commits made with this CLI; a pending `commit confirmed` |
+| `show protocols`, `show clock [detail]`, `show users`, `where`, `systat`, `show tech-support` | As on IOS |
+| `configure revert now` | Roll back a pending `commit confirmed` at once |
+| `copy running-config file:PATH`, `write terminal` | Save or print the IOS-style configuration |
+| `reload` | Reboot the firewall (asks first) |
+| `terminal length N\|0`, `terminal width N`, `terminal history size N`, `show terminal` | Paging (`--More--`) and history for this session |
+| `line vty 0 4` / `line console 0`: `exec-timeout M [S]`, `length`, `width`, `history size` | The same, saved in `~/.pfsense-cli/ios-prefs.json` |
+| `alias exec NAME COMMAND`, `show aliases` | Command aliases, saved on this computer (`h`, `lo`, `p`, `s`, `w` built in) |
+| `\| include\|exclude\|begin\|section\|count REGEX`, `\| redirect\|append\|tee FILE` | Output filters |
+| `help`, `?`, Tab | Help and completion |
+
 Not supported (rejected with a reason): `ip access-group ... out` (use `in` on the source
 interface), `description` (pfSense interfaces have no description field), non-contiguous
-wildcards, NAT, DHCP, VPN.
+wildcards, NAT, DHCP, VPN. Commands from the IOS Configuration Fundamentals reference that
+have no pfSense equivalent (`boot`, `config-register`, `banner`, `service`, `dir`, `erase`,
+`write erase`, `configure replace`, `clock set`, `debug` and similar) answer with the reason
+instead of "Invalid input".
 
 ### PAN-OS (`panos_pfsense.py`)
 
