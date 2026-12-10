@@ -4,6 +4,7 @@
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -286,6 +287,37 @@ class PanTests(unittest.TestCase):
             "192.168.10.50 destination any action deny", "commit", "exit", "exit"])
         self.assertIn("Ended 1 open connection(s)", out)
         self.assertEqual(db_of(s)["states"], [])
+
+
+@unittest.skipUnless(shutil.which("sh"), "needs a POSIX sh to stand in for the firewall")
+class SshTests(unittest.TestCase):
+    def runner(self):
+        # 'sh -c "exec sh" /bin/sh' reads commands from stdin, like ssh admin@fw /bin/sh
+        return core.SshRunner(["sh", "-c", "exec sh"], "test")
+
+    def test_runner_runs_commands_and_keeps_one_session(self):
+        r = self.runner()
+        self.assertEqual(r.run("echo hello"), "hello")
+        self.assertEqual(r.run("echo err 1>&2; echo out"), "err\nout")
+        self.assertEqual(r.run("echo $$"), r.run("echo $$"))     # one shell session
+        self.assertEqual(r.run("exit 3; echo no"), "")           # a command cannot end it
+        self.assertEqual(r.run("echo still"), "still")
+        self.assertEqual(r.run("printf 'a\\nb\\n'"), "a\nb")
+        r.close()
+
+    def test_backend_uses_ssh_for_shell_and_logs_then_falls_back(self):
+        d = tempfile.mkdtemp()
+        api = core.MockAPI(os.path.join(d, "s.json"))
+        r = self.runner()
+        b = core.Backend(api, "mock", ssh=r)
+        self.assertEqual(b.shell("echo via-ssh"), "via-ssh")
+        self.assertEqual(b.post("diagnostics/command_prompt", {"command": "echo hi"}),
+                         {"output": "hi"})
+        r.argv = ["sh", "-c", "exit 1"]     # the SSH session dies...
+        r.close()
+        out = b.post("diagnostics/command_prompt", {"command": "ntpq -pn"})
+        self.assertIn("192.0.2.123", out["output"])     # ...and the REST API takes over
+        self.assertTrue(b.ssh_failed)
 
 
 class TimerTest(unittest.TestCase):

@@ -872,13 +872,128 @@ class MockAPI:
 
 
 # --------------------------------------------------------------------------
+# SSH: a second connection for shell-level work
+# --------------------------------------------------------------------------
+
+LOG_FILES = {"status/logs/firewall": "/var/log/filter.log",
+             "status/logs/system": "/var/log/system.log"}
+
+
+class SshRunner:
+    """One persistent ssh session running /bin/sh on the firewall. Commands go in on stdin
+    and each ends with a marker line, so many commands share one login."""
+
+    def __init__(self, argv, label="ssh"):
+        self.argv = list(argv)      # e.g. ["ssh", "-p", "22", "admin@fw"]: the shell is added
+        self.label = label
+        self.proc = None
+        self.lock = threading.Lock()
+        self.lines = None
+
+    def _start(self):
+        import queue
+        import subprocess
+        self.proc = subprocess.Popen(self.argv + ["/bin/sh"], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.lines = queue.Queue()
+
+        def reader(proc, q):
+            for raw in iter(proc.stdout.readline, b""):
+                q.put(raw.decode("utf-8", "replace").rstrip("\r\n"))
+            q.put(None)
+        threading.Thread(target=reader, args=(self.proc, self.lines), daemon=True).start()
+
+    def run(self, cmd, timeout=60):
+        """Run cmd (stdout and stderr together); return its output. Raises ApiError."""
+        import queue
+        import time
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                self._start()
+            mark = "__PFCLI_" + uuid.uuid4().hex + "__"
+            script = f"( {cmd}\n) 2>&1 </dev/null; echo; echo {mark}$?\n"
+            try:
+                self.proc.stdin.write(script.encode("utf-8"))
+                self.proc.stdin.flush()
+            except OSError as e:
+                self.close()
+                raise ApiError(f"ssh to {self.label}: {e}")
+            out, end = [], time.time() + timeout
+            while True:
+                try:
+                    line = self.lines.get(timeout=max(0.1, end - time.time()))
+                except queue.Empty:
+                    self.close()
+                    raise ApiError(f"ssh to {self.label}: no answer in {timeout} s")
+                if line is None:
+                    self.close()
+                    raise ApiError(f"ssh to {self.label}: the connection closed "
+                                   f"(check the key, user and host)")
+                if line.startswith(mark):
+                    if out and out[-1] == "":
+                        out.pop()
+                    return "\n".join(out)
+                out.append(line)
+
+    def stream(self, cmd):
+        """Start cmd in its own ssh session; returns the Popen (read .stdout, then terminate)."""
+        import subprocess
+        return subprocess.Popen(self.argv + [cmd], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+        self.proc = None
+
+
+def ssh_argv(target, port=None, key=None, options=()):
+    argv = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15",
+            "-o", "ConnectTimeout=10"]
+    if port:
+        argv += ["-p", str(port)]
+    if key:
+        argv += ["-i", os.path.expanduser(key), "-o", "IdentitiesOnly=yes"]
+    for o in options:
+        argv += ["-o", o]
+    return argv + [target]
+
+
+# --------------------------------------------------------------------------
 # Backend: state and reversible actions
 # --------------------------------------------------------------------------
 
 class Backend:
-    def __init__(self, api, label):
+    def __init__(self, api, label, ssh=None):
         self.api = api
         self.label = label  # host name or "mock"
+        self.ssh = ssh      # SshRunner: shell commands and logs go over SSH when set
+        self.ssh_failed = False
+
+    def _use_ssh(self):
+        return self.ssh is not None and not self.ssh_failed
+
+    def _ssh_down(self, e):
+        self.ssh_failed = True
+        print(f"% SSH is not working ({e}); using the REST API instead.", file=sys.stderr)
+
+    def shell(self, cmd, timeout=60):
+        """Run a shell command on the firewall: over SSH when connected, else the REST API."""
+        if self._use_ssh():
+            try:
+                return self.ssh.run(cmd, timeout)
+            except ApiError as e:
+                self._ssh_down(e)
+        d = self.api.call("POST", "diagnostics/command_prompt", body={"command": cmd},
+                          timeout=timeout) or {}
+        return d.get("output") or ""
 
     # -- reading ------------------------------------------------------------
     def load(self):
@@ -966,11 +1081,20 @@ class Backend:
         }
 
     def get(self, path, params=None):
-        """A read-only call for show commands."""
+        """A read-only call for show commands. Logs are read over SSH when connected."""
+        if path in LOG_FILES and self._use_ssh():
+            n = int((params or {}).get("limit") or 100)
+            try:
+                out = self.ssh.run(f"tail -n {n} {LOG_FILES[path]}", 60)
+                return [{"id": i, "text": t} for i, t in enumerate(out.splitlines()) if t]
+            except ApiError as e:
+                self._ssh_down(e)
         return self.api.call("GET", path, params=params)
 
     def post(self, path, body=None, timeout=None):
         """For diagnostics (ping, traceroute, reboot), not configuration."""
+        if path == "diagnostics/command_prompt":
+            return {"output": self.shell((body or {}).get("command", ""), timeout or 60)}
         if timeout:
             return self.api.call("POST", path, body=body or {}, timeout=timeout)
         return self.api.call("POST", path, body=body or {})
@@ -1716,40 +1840,6 @@ def clear_rule_counters(backend):
     audit("pfsense-cli", backend.label, "clear-counters", {})
 
 
-def watch_log(backend, emit, interval=3.0, show_system=False):
-    """Print new firewall (and system) log lines until Ctrl+C."""
-    import time
-    seen = set()
-    for e in backend.get("status/logs/firewall", {"limit": 200}) or []:
-        seen.add(e.get("text"))
-    if show_system:
-        for e in backend.get("status/logs/system", {"limit": 200}) or []:
-            seen.add(e.get("text"))
-    try:
-        while True:
-            time.sleep(interval)
-            new = []
-            for e in reversed(backend.get("status/logs/firewall", {"limit": 200}) or []):
-                t = e.get("text")
-                if t not in seen:
-                    seen.add(t)
-                    x = parse_filterlog(t)
-                    if x:
-                        new.append(("fw", x))
-            if show_system:
-                for e in reversed(backend.get("status/logs/system", {"limit": 50}) or []):
-                    t = e.get("text")
-                    if t not in seen:
-                        seen.add(t)
-                        new.append(("sys", t))
-            for kind, x in new:
-                emit(kind, x)
-            if len(seen) > 5000:
-                seen = set(list(seen)[-2000:])
-    except KeyboardInterrupt:
-        return
-
-
 # --------------------------------------------------------------------------
 # Shell base
 # --------------------------------------------------------------------------
@@ -1989,7 +2079,11 @@ class ShellBase:
         if not parts:
             return lines
         how = parts[0].lower()
-        pat = parts[1] if len(parts) > 1 else ""
+        pat = parts[1].strip() if len(parts) > 1 else ""
+        if len(pat) >= 2 and pat[0] == pat[-1] and pat[0] in "\"'":
+            pat = pat[1:-1]            # PAN-OS style: | match "a|b"
+        if how == "except":
+            how = "exclude"            # PAN-OS name for exclude
         try:
             rx = re.compile(pat)
         except re.error:
@@ -2068,6 +2162,8 @@ class ShellBase:
                 self.committer.rollback(self.committer.pending_id, reason="session ended")
         if self.ops:
             print(f"% {len(self.ops)} staged change(s) were not committed and are discarded.")
+        if self.backend.ssh is not None:
+            self.backend.ssh.close()
         audit(self.tool, self.backend.label, "logout")
 
 
@@ -2085,7 +2181,18 @@ def connect(args, tool):
     if not key:
         key = getpass.getpass(f"API key for {args.host}: ")
     verify = False if args.insecure else (args.ca_cert or True)
-    return Backend(RestAPI(args.host, key, verify=verify), args.host)
+    ssh = None
+    if args.ssh is not None:
+        target = args.ssh or "admin@" + args.host.rsplit(":", 1)[0].strip("[]")
+        if "@" not in target:
+            target = "admin@" + target
+        ssh = SshRunner(ssh_argv(target, args.ssh_port, args.ssh_key, args.ssh_option or ()),
+                        target)
+        try:
+            ssh.run("true", 20)
+        except ApiError as e:
+            raise SystemExit(f"SSH to {target} failed: {e}")
+    return Backend(RestAPI(args.host, key, verify=verify), args.host, ssh=ssh)
 
 
 def add_common_args(p):
@@ -2095,6 +2202,13 @@ def add_common_args(p):
     p.add_argument("--ca-cert", help="CA or certificate file to verify the firewall's HTTPS")
     p.add_argument("--insecure", action="store_true",
                    help="do not verify the firewall's HTTPS certificate (self-signed)")
+    p.add_argument("--ssh", nargs="?", const="", metavar="[USER@]HOST",
+                   help="also connect over SSH (default admin@<--host>) for shell commands, "
+                        "logs and live log streaming")
+    p.add_argument("--ssh-port", type=int, help="SSH port (default 22)")
+    p.add_argument("--ssh-key", help="SSH private key file")
+    p.add_argument("--ssh-option", action="append", metavar="OPTION",
+                   help="extra ssh -o option, e.g. UserKnownHostsFile=FILE (repeatable)")
     p.add_argument("--mock", action="store_true", help="use a built-in lab firewall, no network")
     p.add_argument("--mock-state", help="with --mock: keep the lab firewall in this JSON file")
     p.add_argument("--mock-no-placement", action="store_true", help=argparse_suppress())

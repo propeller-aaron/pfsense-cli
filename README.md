@@ -48,6 +48,25 @@ python ios_pfsense.py --host 192.168.1.1 --insecure
 | `--ca-cert` | Verify the firewall's HTTPS certificate with this file |
 | `--insecure` | Skip the certificate check (pfSense's default certificate is self-signed) |
 | `--mock`, `--mock-state FILE` | Use the lab firewall, optionally saved to a file between runs |
+| `--ssh [USER@HOST]` | Optional: also connect over SSH (default `admin@<--host>`) |
+| `--ssh-port`, `--ssh-key FILE`, `--ssh-option OPT` | SSH port, private key, extra `ssh -o` options |
+
+### SSH (optional)
+
+The REST API stays the main connection and is all you need. With `--ssh`, the scripts also
+open one SSH session to the firewall and use it for shell-level work: killing connections,
+rule counters, reading logs, NTP and neighbour tables, traceroute. `terminal monitor` (IOS)
+then streams the logs as pfSense writes them instead of checking every 3 seconds.
+Configuration still goes through the REST API. If the SSH session fails, the scripts say so
+and carry on over the REST API.
+
+SSH needs the system `ssh` client (built into Windows 10+, macOS and Linux), SSH enabled on
+pfSense (System > Advanced > Admin Access, ideally "Public Key Only"), and your public key
+on a pfSense account that can run shell commands as root (such as `admin`):
+
+```
+python ios_pfsense.py --host 192.168.1.1 --insecure --ssh --ssh-key ~/.ssh/pfsense_ed25519
+```
 
 ## How changes work
 

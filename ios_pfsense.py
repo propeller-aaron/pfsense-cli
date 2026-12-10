@@ -1117,6 +1117,7 @@ class IosShell(core.ShellBase):
         self.running = False
 
     def on_exit(self):
+        self.term_no_monitor([], [])
         if self.revert_mark is not None:
             # The router would roll back when the timer ran out; this program ends with the session.
             self.p("Rollback Confirmed Change: the revert timer is still running and this session "
@@ -2089,6 +2090,9 @@ class IosShell(core.ShellBase):
             return
         stop = threading.Event()
         names = self._acl_names()
+        if self.backend._use_ssh():
+            self._monitor_ssh(stop, names)
+            return
         seen = {e.get("text") for e in self.backend.get("status/logs/firewall", {"limit": 200}) or []}
         seen |= {e.get("text") for e in self.backend.get("status/logs/system", {"limit": 100}) or []}
 
@@ -2114,10 +2118,34 @@ class IosShell(core.ShellBase):
         self._mon = stop
         threading.Thread(target=run, daemon=True).start()
 
+    def _monitor_ssh(self, stop, names):
+        """Stream the logs as pfSense writes them (tail -F over its own SSH session)."""
+        proc = self.backend.ssh.stream("tail -F -n 0 /var/log/filter.log /var/log/system.log")
+
+        def run():
+            for raw in iter(proc.stdout.readline, b""):
+                if stop.is_set():
+                    break
+                t = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if not t or t.startswith("==> "):
+                    continue
+                x = core.parse_filterlog(t)
+                if x:
+                    self._async_out(self._acl_log_line(x, names))
+                elif "filterlog" not in t:
+                    self._async_out(t)
+        self._mon = stop
+        self._mon_proc = proc
+        threading.Thread(target=run, daemon=True).start()
+
     def term_no_monitor(self, v, k):
         if getattr(self, "_mon", None):
             self._mon.set()
             self._mon = None
+        proc = getattr(self, "_mon_proc", None)
+        if proc is not None:
+            proc.terminate()
+            self._mon_proc = None
 
     def clear_acl_counters(self, v, k):
         if v:
