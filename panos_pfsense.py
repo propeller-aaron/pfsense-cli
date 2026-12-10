@@ -11,6 +11,9 @@ pfSense rules on the 'from' interface, above the GUI rules, followed by an
 interzone-default deny. As on PAN-OS, configure-mode changes go into a candidate
 configuration that `commit` applies; `load config version <job>` followed by
 `commit` returns to an earlier committed version. See README.md.
+
+A learning and practice tool, not a production firewall: it imitates the vendor
+command line on top of pfSense and is not a Cisco or Palo Alto product.
 """
 from __future__ import annotations
 
@@ -3835,7 +3838,9 @@ class PanShell(core.ShellBase):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Palo Alto PAN-OS-style command line for pfSense.")
+    p = argparse.ArgumentParser(description="Palo Alto PAN-OS-style command line for pfSense.",
+                                epilog="A learning and practice tool, not a production firewall. "
+                                       "Not a Palo Alto Networks product.")
     core.add_common_args(p)
     args = p.parse_args(argv)
     backend = core.connect(args, "panos-pfsense")

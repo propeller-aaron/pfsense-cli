@@ -3,6 +3,14 @@
 Vendor-style command lines for pfSense, so people who know Cisco IOS or Palo Alto
 PAN-OS can manage a pfSense firewall with the commands they already know.
 
+> **A learning and practice tool, not a production firewall.** These scripts imitate the
+> IOS and PAN-OS command lines on top of pfSense so you can learn and practise vendor
+> commands without the vendor's hardware. They are not Cisco or Palo Alto products, do not
+> give pfSense those products' features (App-ID, threat prevention, User-ID, support,
+> certifications and so on), and are not meant to replace a real firewall or to manage
+> production networks. Use them on lab and practice firewalls. Provided as is, with no
+> warranty; you are responsible for what you change with them.
+
 | Script | Feels like |
 |---|---|
 | `ios_pfsense.py` | Cisco IOS / Packet Tracer: `enable`, `conf t`, `sh ip int br`, `?`, Tab, `do`, `\| include` |

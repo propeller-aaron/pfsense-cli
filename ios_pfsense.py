@@ -9,6 +9,9 @@ As on a Cisco router, each configuration line takes effect when you enter it.
 Use `configure terminal revert timer <minutes>` and `configure confirm` as the
 safety net, and `write memory` / `configure replace nvram:startup-config` to
 save and return to a known configuration. See README.md.
+
+A learning and practice tool, not a production firewall: it imitates the vendor
+command line on top of pfSense and is not a Cisco or Palo Alto product.
 """
 from __future__ import annotations
 
@@ -2455,7 +2458,9 @@ class IosShell(core.ShellBase):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Cisco IOS-style command line for pfSense.")
+    p = argparse.ArgumentParser(description="Cisco IOS-style command line for pfSense.",
+                                epilog="A learning and practice tool, not a production firewall. "
+                                       "Not a Cisco product.")
     core.add_common_args(p)
     args = p.parse_args(argv)
     backend = core.connect(args, "ios-pfsense")
