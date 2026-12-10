@@ -1,0 +1,1361 @@
+"""
+pfsense_core: shared engine for the vendor-style pfSense command lines
+(ios_pfsense.py and panos_pfsense.py).
+
+It provides:
+  - LineReader: a key-by-key line editor with ?, Tab, history and arrows
+    (Windows console and POSIX terminals), falling back to plain lines when
+    input is piped.
+  - A command tree (Node) with keyword abbreviation, ? help and Tab completion.
+  - RestAPI (pfSense-pkg-RESTAPI v2) and MockAPI (an in-memory lab firewall).
+  - Backend: reads pfSense state and runs reversible actions.
+  - plan(): turns "live" and "candidate" state into actions.
+  - Committer: commit, commit-confirmed with automatic rollback, rollback of the
+    last commit, a per-firewall journal and an audit log.
+  - ShellBase: the read-eval loop shared by both front ends.
+
+Only the standard library is needed, plus `requests` for a real firewall.
+"""
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import getpass
+import ipaddress
+import json
+import os
+import re
+import sys
+import threading
+import uuid
+
+STATE_DIR = os.path.join(os.path.expanduser("~"), ".pfsense-cli")
+
+
+# --------------------------------------------------------------------------
+# Errors and small helpers
+# --------------------------------------------------------------------------
+
+class CliError(Exception):
+    """A command was rejected. pos is the index of the offending token."""
+
+    def __init__(self, msg, pos=None):
+        super().__init__(msg)
+        self.msg = msg
+        self.pos = pos
+
+
+class ApiError(Exception):
+    pass
+
+
+def parse_ip(text):
+    if text is None or text.count(".") != 3:
+        return None
+    try:
+        return str(ipaddress.IPv4Address(text))
+    except ValueError:
+        return None
+
+
+def mask_to_prefix(mask):
+    n = int(ipaddress.IPv4Address(mask))
+    inv = (~n) & 0xFFFFFFFF
+    if inv & (inv + 1):
+        raise ValueError("non-contiguous mask")
+    return bin(n).count("1")
+
+
+def wildcard_to_prefix(wc):
+    n = int(ipaddress.IPv4Address(wc))
+    if n & (n + 1):
+        raise ValueError("non-contiguous wildcard")
+    return 32 - bin(n).count("1")
+
+
+def prefix_to_mask(prefix):
+    return str(ipaddress.IPv4Network(f"0.0.0.0/{prefix}").netmask)
+
+
+def prefix_to_wildcard(prefix):
+    return str(ipaddress.IPv4Network(f"0.0.0.0/{prefix}").hostmask)
+
+
+def parse_cidr(text):
+    """'10.0.0.0/8' -> '10.0.0.0/8' (host bits must be zero), else None."""
+    if not text or "/" not in text:
+        return None
+    try:
+        return str(ipaddress.IPv4Network(text, strict=True))
+    except ValueError:
+        return None
+
+
+def contains(ip, prefix_ip, prefix):
+    try:
+        net = ipaddress.IPv4Network(f"{prefix_ip}/{prefix}", strict=False)
+        return ipaddress.IPv4Address(ip) in net
+    except ValueError:
+        return False
+
+
+def now_iso():
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def tag_of(rule):
+    """'[acl WEB 10] text' -> '[acl WEB 10]'."""
+    d = rule.get("descr") or ""
+    if d.startswith("[") and "]" in d:
+        return d[: d.index("]") + 1]
+    return None
+
+
+def iface_list(rule):
+    v = rule.get("interface")
+    if v is None:
+        return []
+    if isinstance(v, str):
+        return [x for x in v.split(",") if x]
+    return list(v)
+
+
+RULE_FIELDS = ("type", "protocol", "source", "source_port", "destination",
+               "destination_port", "log", "descr", "disabled")
+
+
+def canon_rule(rule):
+    """Comparable form of a pfSense rule (only the fields these tools set)."""
+    proto = rule.get("protocol")
+    return (
+        rule.get("type") or "pass",
+        None if proto in (None, "", "any") else proto,
+        rule.get("source") or "any",
+        rule.get("source_port") or None,
+        rule.get("destination") or "any",
+        rule.get("destination_port") or None,
+        bool(rule.get("log")),
+        rule.get("descr") or "",
+        bool(rule.get("disabled")),
+    )
+
+
+def rule_body(rule):
+    out = {k: rule.get(k) for k in RULE_FIELDS}
+    if out["protocol"] in ("", "any"):
+        out["protocol"] = None
+    out["log"] = bool(out["log"])
+    out["disabled"] = bool(out["disabled"])
+    return out
+
+
+# --------------------------------------------------------------------------
+# Line editor
+# --------------------------------------------------------------------------
+
+class LineReader:
+    """Reads one command line. ? shows help at once, Tab completes."""
+
+    def __init__(self):
+        self.tty = sys.stdin.isatty() and sys.stdout.isatty()
+        self.history = []
+        if self.tty and os.name == "nt":
+            os.system("")  # turn on ANSI escape handling in the Windows console
+
+    # -- keys ---------------------------------------------------------------
+    def _getkey(self):
+        if os.name == "nt":
+            import msvcrt
+            ch = msvcrt.getwch()
+            if ch in ("\x00", "\xe0"):
+                code = msvcrt.getwch()
+                return {"H": "up", "P": "down", "K": "left", "M": "right",
+                        "G": "home", "O": "end", "S": "del"}.get(code, "")
+            return ch
+        import termios
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        new = termios.tcgetattr(fd)
+        new[0] &= ~(termios.IXON | termios.ICRNL)
+        new[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG | termios.IEXTEN)
+        new[6][termios.VMIN] = 1
+        new[6][termios.VTIME] = 0
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, new)
+            ch = os.read(fd, 1).decode(errors="ignore")
+            if ch == "\x1b":
+                seq = os.read(fd, 2).decode(errors="ignore")
+                if seq in ("[A", "[B", "[C", "[D", "[H", "[F", "OH", "OF"):
+                    return {"[A": "up", "[B": "down", "[C": "right", "[D": "left",
+                            "[H": "home", "[F": "end", "OH": "home", "OF": "end"}[seq]
+                if seq == "[3":
+                    os.read(fd, 1)
+                    return "del"
+                return ""
+            return ch
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    @staticmethod
+    def _redraw(prompt, buf, pos):
+        sys.stdout.write("\r" + prompt + buf + "\x1b[K")
+        back = len(buf) - pos
+        if back:
+            sys.stdout.write(f"\x1b[{back}D")
+        sys.stdout.flush()
+
+    # -- public -------------------------------------------------------------
+    def read(self, prompt, on_help, on_complete):
+        """Return the line, None (help was shown), '\\x03' (Ctrl-C) or
+        '\\x1a' (Ctrl-Z). Raise EOFError at end of piped input."""
+        if not self.tty:
+            line = sys.stdin.readline()
+            if line == "":
+                raise EOFError
+            line = line.rstrip("\r\n")
+            print(prompt + line)
+            if line.endswith("?"):
+                on_help(line[:-1])
+                return None
+            return line
+
+        buf, pos, hidx = "", 0, len(self.history)
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+        while True:
+            k = self._getkey()
+            if k in ("\r", "\n"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                if buf.strip():
+                    self.history.append(buf)
+                return buf
+            if k == "?":
+                sys.stdout.write("?\n")
+                on_help(buf[:pos])
+                self._redraw(prompt, buf, pos)
+            elif k == "\t":
+                new = on_complete(buf[:pos])
+                if new is not None:
+                    buf, pos = new + buf[pos:], len(new)
+                self._redraw(prompt, buf, pos)
+            elif k in ("\x08", "\x7f"):
+                if pos:
+                    buf, pos = buf[: pos - 1] + buf[pos:], pos - 1
+                    self._redraw(prompt, buf, pos)
+            elif k == "del":
+                buf = buf[:pos] + buf[pos + 1:]
+                self._redraw(prompt, buf, pos)
+            elif k == "\x03":
+                sys.stdout.write("^C\n")
+                return "\x03"
+            elif k == "\x1a":
+                sys.stdout.write("^Z\n")
+                return "\x1a"
+            elif k in ("left", "\x02"):
+                pos = max(0, pos - 1)
+                self._redraw(prompt, buf, pos)
+            elif k in ("right", "\x06"):
+                pos = min(len(buf), pos + 1)
+                self._redraw(prompt, buf, pos)
+            elif k in ("home", "\x01"):
+                pos = 0
+                self._redraw(prompt, buf, pos)
+            elif k in ("end", "\x05"):
+                pos = len(buf)
+                self._redraw(prompt, buf, pos)
+            elif k == "\x15":  # Ctrl-U
+                buf, pos = "", 0
+                self._redraw(prompt, buf, pos)
+            elif k in ("up", "\x10"):
+                if hidx > 0:
+                    hidx -= 1
+                    buf = self.history[hidx]
+                    pos = len(buf)
+                    self._redraw(prompt, buf, pos)
+            elif k in ("down", "\x0e"):
+                if hidx < len(self.history):
+                    hidx += 1
+                    buf = self.history[hidx] if hidx < len(self.history) else ""
+                    pos = len(buf)
+                    self._redraw(prompt, buf, pos)
+            elif len(k) == 1 and k.isprintable():
+                buf, pos = buf[:pos] + k + buf[pos:], pos + 1
+                self._redraw(prompt, buf, pos)
+
+
+def ask(question, default="y"):
+    """A yes/no prompt that works with piped input too."""
+    sys.stdout.write(question)
+    sys.stdout.flush()
+    line = sys.stdin.readline()
+    if line == "":
+        print()
+        return False
+    ans = line.strip().lower()
+    if not sys.stdin.isatty():
+        print(ans)
+    if ans == "":
+        ans = default
+    return ans in ("y", "yes", "confirm")
+
+
+# --------------------------------------------------------------------------
+# Command tree
+# --------------------------------------------------------------------------
+
+class Node:
+    """kind 'kw' matches a keyword (abbreviations allowed); kind 'arg' matches
+    a value of type ptype. A node with `custom` hands the rest of the line to
+    an object with options(tokens, partial) and parse(tokens, base)."""
+
+    def __init__(self, word, help="", kind="kw", func=None, children=(),
+                 ptype=None, custom=None, hidden=False):
+        self.word = word
+        self.help = help
+        self.kind = kind
+        self.func = func
+        self.children = list(children)
+        self.ptype = ptype
+        self.custom = custom
+        self.hidden = hidden
+
+    def add(self, *children):
+        self.children.extend(children)
+        return self
+
+
+def kw(word, help, func=None, *children, hidden=False):
+    return Node(word, help, "kw", func, children, hidden=hidden)
+
+
+def arg(ptype, help, func=None, *children, display=None):
+    return Node(display or ptype_display(ptype), help, "arg", func, children, ptype=ptype)
+
+
+def custom(word, help, obj, func):
+    return Node(word, help, "arg", func, (), ptype="custom", custom=obj)
+
+
+def ptype_display(ptype):
+    if ptype in ("ip", "mask", "wildcard"):
+        return "A.B.C.D"
+    if ptype == "cidr":
+        return "A.B.C.D/N"
+    if ptype == "word":
+        return "WORD"
+    if ptype == "line":
+        return "LINE"
+    if ptype.startswith("num:"):
+        lo, hi = ptype[4:].split("-")
+        return f"<{lo}-{hi}>"
+    return ptype.upper()
+
+
+def arg_ok(ptype, tok):
+    if ptype in ("ip", "mask", "wildcard"):
+        return parse_ip(tok) is not None
+    if ptype == "cidr":
+        return parse_cidr(tok) is not None
+    if ptype in ("word", "line"):
+        return True
+    if ptype.startswith("num:"):
+        lo, hi = (int(x) for x in ptype[4:].split("-"))
+        return tok.isdigit() and lo <= int(tok) <= hi
+    return False
+
+
+def match_keyword(tok, words):
+    """Exact match wins, then a unique prefix. Returns the word or raises."""
+    low = tok.lower()
+    if low in words:
+        return low
+    hits = [w for w in words if w.startswith(low)]
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        raise CliError("ambiguous")
+    return None
+
+
+class Walk:
+    def __init__(self, node, vals, kws, rest, rest_index):
+        self.node, self.vals, self.kws = node, vals, kws
+        self.rest, self.rest_index = rest, rest_index
+
+
+def walk(root, tokens):
+    node, vals, kws = root, [], []
+    i = 0
+    while i < len(tokens):
+        if node.custom is not None:
+            return Walk(node, vals, kws, tokens[i:], i)
+        tok = tokens[i]
+        kwmap = {c.word: c for c in node.children if c.kind == "kw"}
+        try:
+            w = match_keyword(tok, kwmap)
+        except CliError:
+            raise CliError("ambiguous", i)
+        if w is not None:
+            node = kwmap[w]
+            kws.append(w)
+            i += 1
+            continue
+        child = None
+        for c in node.children:
+            if c.kind == "arg" and (c.ptype == "custom" or arg_ok(c.ptype, tok)):
+                child = c
+                break
+        if child is None:
+            raise CliError("invalid", i)
+        if child.ptype == "custom":
+            return Walk(child, vals, kws, tokens[i:], i)
+        if child.ptype == "line":
+            vals.append(" ".join(tokens[i:]))
+            return Walk(child, vals, kws, [], len(tokens))
+        vals.append(tok)
+        node = child
+        i += 1
+    return Walk(node, vals, kws, [], i)
+
+
+def node_options(node, partial):
+    """List of (word, help) for ? help. partial=None means 'after a space'."""
+    if node.custom is not None:
+        return node.custom.options([], partial)
+    out = []
+    if node.kind == "arg" and node.ptype == "line" and partial is None:
+        return [("<cr>", "")] if node.func else []
+    for c in node.children:
+        if c.hidden:
+            continue
+        if partial is None:
+            out.append((c.word, c.help))
+        elif c.kind == "kw" and c.word.startswith(partial.lower()):
+            out.append((c.word, c.help))
+    if partial is None:
+        args = [o for o in out if o[0] not in {c.word for c in node.children if c.kind == "kw"}]
+        kws_ = sorted(o for o in out if o not in args)
+        out = args + kws_
+        if node.func:
+            out.append(("<cr>", ""))
+    else:
+        out.sort()
+    return out
+
+
+def split_tokens(line):
+    return [(m.group(), m.start()) for m in re.finditer(r"\S+", line)]
+
+
+# --------------------------------------------------------------------------
+# pfSense REST API (v2) and the mock
+# --------------------------------------------------------------------------
+
+class RestAPI:
+    """pfSense-pkg-RESTAPI v2. Auth with an API key (X-API-Key)."""
+
+    def __init__(self, host, key, verify=True, timeout=20):
+        import requests
+        self.requests = requests
+        self.base = f"https://{host}/api/v2/"
+        self.s = requests.Session()
+        self.s.headers.update({"X-API-Key": key, "Accept": "application/json"})
+        self.s.verify = verify
+        self.timeout = timeout
+        if verify is False:
+            try:
+                import urllib3
+                urllib3.disable_warnings()
+            except Exception:
+                pass
+
+    def call(self, method, path, params=None, body=None):
+        try:
+            r = self.s.request(method, self.base + path, params=params,
+                               json=body, timeout=self.timeout)
+        except self.requests.RequestException as e:
+            raise ApiError(f"{method} {path}: {e}")
+        try:
+            j = r.json()
+        except ValueError:
+            raise ApiError(f"{method} {path}: HTTP {r.status_code}, reply was not JSON")
+        code = j.get("code", r.status_code) if isinstance(j, dict) else r.status_code
+        if r.status_code >= 400 or (isinstance(code, int) and code >= 400):
+            msg = j.get("message") if isinstance(j, dict) else None
+            raise ApiError(f"{method} {path}: {msg or 'HTTP %s' % r.status_code}")
+        return j.get("data") if isinstance(j, dict) else j
+
+
+MOCK_SEED = {
+    "hostname": {"hostname": "lab-fw", "domain": "lab.local"},
+    "version": {"version": "26.07-RELEASE", "base": "26.07", "patch": "0",
+                "buildtime": "mock"},
+    "interfaces": [
+        {"id": "wan", "if": "mvneta0", "descr": "WAN", "enable": True,
+         "typev4": "static", "ipaddr": "203.0.113.2", "subnet": 29},
+        {"id": "lan", "if": "mvneta1", "descr": "LAN", "enable": True,
+         "typev4": "static", "ipaddr": "192.168.10.1", "subnet": 24},
+        {"id": "opt1", "if": "mvneta1.20", "descr": "SERVERS", "enable": True,
+         "typev4": "static", "ipaddr": "192.168.20.1", "subnet": 26},
+        {"id": "opt2", "if": "tun_wg0", "descr": "TUNNEL", "enable": True,
+         "typev4": "static", "ipaddr": "10.99.0.1", "subnet": 24},
+        {"id": "opt3", "if": "mvneta1.4084", "descr": "WAN2", "enable": True,
+         "typev4": "dhcp", "ipaddr": "dhcp", "subnet": None},
+    ],
+    "status": [
+        {"name": "wan", "descr": "WAN", "hwif": "mvneta0", "status": "up",
+         "ipaddr": "203.0.113.2", "subnet": "29", "macaddr": "02:00:00:00:00:01"},
+        {"name": "lan", "descr": "LAN", "hwif": "mvneta1", "status": "up",
+         "ipaddr": "192.168.10.1", "subnet": "24", "macaddr": "02:00:00:00:00:02"},
+        {"name": "opt1", "descr": "SERVERS", "hwif": "mvneta1.20", "status": "up",
+         "ipaddr": "192.168.20.1", "subnet": "26", "macaddr": "02:00:00:00:00:02"},
+        {"name": "opt2", "descr": "TUNNEL", "hwif": "tun_wg0", "status": "up",
+         "ipaddr": "10.99.0.1", "subnet": "24", "macaddr": ""},
+        {"name": "opt3", "descr": "WAN2", "hwif": "mvneta1.4084", "status": "no carrier",
+         "ipaddr": "", "subnet": "", "macaddr": "02:00:00:00:00:02"},
+    ],
+    "gateways": [
+        {"name": "WANGW", "interface": "wan", "ipprotocol": "inet",
+         "gateway": "203.0.113.1", "descr": "Fiber"},
+        {"name": "TUNNEL_GW", "interface": "opt2", "ipprotocol": "inet",
+         "gateway": "10.99.0.2", "descr": "WireGuard peer"},
+        {"name": "WAN2_DHCP", "interface": "opt3", "ipprotocol": "inet",
+         "gateway": "dynamic", "descr": "4G backup"},
+    ],
+    "routes": [
+        {"network": "172.16.50.0/24", "gateway": "TUNNEL_GW", "descr": "Route to branch office",
+         "disabled": False},
+    ],
+    "rules": [
+        {"type": "pass", "interface": ["wan"], "ipprotocol": "inet", "protocol": "tcp",
+         "source": "any", "source_port": None, "destination": "203.0.113.3",
+         "destination_port": "443", "descr": "Allow HTTPS to web server", "log": False,
+         "disabled": False, "tracker": "1000000001"},
+        {"type": "pass", "interface": ["lan"], "ipprotocol": "inet", "protocol": None,
+         "source": "lan", "source_port": None, "destination": "any",
+         "destination_port": None, "descr": "Default allow LAN to any rule",
+         "log": False, "disabled": False, "tracker": "1000000002"},
+        {"type": "pass", "interface": ["opt1"], "ipprotocol": "inet", "protocol": None,
+         "source": "opt1", "source_port": None, "destination": "any",
+         "destination_port": None, "descr": "Allow SERVERS to any", "log": False,
+         "disabled": False, "tracker": "1000000003"},
+        {"type": "pass", "interface": ["opt2"], "ipprotocol": "inet", "protocol": None,
+         "source": "any", "source_port": None, "destination": "any",
+         "destination_port": None, "descr": "Allow tunnel", "log": False,
+         "disabled": False, "tracker": "1000000004"},
+    ],
+    "aliases": [
+        {"name": "ADMIN_HOSTS", "type": "host", "address": ["192.168.10.50", "192.168.10.51"],
+         "descr": "IT admin PCs"},
+        {"name": "WEB_PORTS", "type": "port", "address": ["80", "443"], "descr": "Web"},
+    ],
+}
+
+
+class MockAPI:
+    """An in-memory firewall that answers the same paths as RestAPI.
+    With state_file, changes survive between runs (for testing rollback)."""
+
+    def __init__(self, state_file=None, honor_placement=True):
+        self.state_file = state_file
+        self.honor_placement = honor_placement
+        if state_file and os.path.exists(state_file):
+            with open(state_file, encoding="utf-8") as f:
+                self.db = json.load(f)
+        else:
+            self.db = copy.deepcopy(MOCK_SEED)
+        self.applied = []
+        self._tracker = 2000000000
+
+    def _save(self):
+        if self.state_file:
+            with open(self.state_file, "w", encoding="utf-8") as f:
+                json.dump(self.db, f, indent=1)
+
+    @staticmethod
+    def _with_ids(items):
+        return [dict(x, id=i) for i, x in enumerate(items)]
+
+    def call(self, method, path, params=None, body=None):
+        db = self.db
+        body = copy.deepcopy(body) if body else {}
+        params = params or {}
+        if method == "GET":
+            table = {
+                "system/hostname": lambda: db["hostname"],
+                "system/version": lambda: db["version"],
+                "interfaces": lambda: copy.deepcopy(db["interfaces"]),
+                "status/interfaces": lambda: copy.deepcopy(db["status"]),
+                "routing/gateways": lambda: self._with_ids(db["gateways"]),
+                "routing/static_routes": lambda: self._with_ids(db["routes"]),
+                "firewall/rules": lambda: self._with_ids(db["rules"]),
+                "firewall/aliases": lambda: self._with_ids(db["aliases"]),
+            }
+            if path not in table:
+                raise ApiError(f"GET {path}: 404 (mock)")
+            return table[path]()
+        if path.endswith("/apply") and method == "POST":
+            self.applied.append(path)
+            return {}
+        if path == "interface" and method == "PATCH":
+            for it in db["interfaces"]:
+                if it["id"] == body.get("id"):
+                    for k, v in body.items():
+                        if k != "id":
+                            it[k] = v
+                    for st in db["status"]:
+                        if st["name"] == it["id"]:
+                            st["status"] = "up" if it["enable"] else "down"
+                            if it["typev4"] == "static":
+                                st["ipaddr"], st["subnet"] = it["ipaddr"], str(it["subnet"])
+                    self._save()
+                    return it
+            raise ApiError("PATCH interface: no such interface (mock)")
+        tables = {"routing/gateway": "gateways", "routing/static_route": "routes",
+                  "firewall/rule": "rules", "firewall/alias": "aliases"}
+        if path in tables:
+            items = db[tables[path]]
+            if method == "POST":
+                body.pop("id", None)
+                place = body.pop("placement", None)
+                if path == "firewall/rule":
+                    self._tracker += 1
+                    body["tracker"] = str(self._tracker)
+                    body.setdefault("disabled", False)
+                if path == "routing/gateway" and any(g["name"] == body["name"] for g in items):
+                    raise ApiError("POST routing/gateway: name already in use (mock)")
+                if place is not None and self.honor_placement:
+                    items.insert(int(place), body)
+                else:
+                    items.append(body)
+                self._save()
+                return body
+            if method == "DELETE":
+                idx = int(params.get("id", -1))
+                if not 0 <= idx < len(items):
+                    raise ApiError(f"DELETE {path}: no object with id {idx} (mock)")
+                gone = items.pop(idx)
+                self._save()
+                return gone
+        raise ApiError(f"{method} {path}: not supported by the mock")
+
+
+# --------------------------------------------------------------------------
+# Backend: state and reversible actions
+# --------------------------------------------------------------------------
+
+class Backend:
+    def __init__(self, api, label):
+        self.api = api
+        self.label = label  # host name or "mock"
+
+    # -- reading ------------------------------------------------------------
+    def load(self):
+        a = self.api
+        host = a.call("GET", "system/hostname") or {}
+        try:
+            ver = a.call("GET", "system/version") or {}
+        except ApiError:
+            ver = {}
+        cfg = a.call("GET", "interfaces") or []
+        try:
+            status = a.call("GET", "status/interfaces") or []
+        except ApiError:
+            status = []
+        st_by = {}
+        for s in status:
+            for k in (s.get("name"), s.get("descr"), s.get("hwif")):
+                if k:
+                    st_by.setdefault(str(k).lower(), s)
+        interfaces = {}
+        for c in cfg:
+            iid = c.get("id")
+            s = st_by.get(str(iid).lower()) or st_by.get(str(c.get("descr", "")).lower()) or {}
+            subnet = c.get("subnet")
+            interfaces[iid] = {
+                "id": iid,
+                "name": c.get("descr") or str(iid).upper(),
+                "hwif": c.get("if") or s.get("hwif") or "",
+                "enable": bool(c.get("enable")),
+                "typev4": c.get("typev4") or "none",
+                "ipaddr": c.get("ipaddr"),
+                "subnet": int(subnet) if str(subnet or "").isdigit() else None,
+                "status": s.get("status") or "unknown",
+                "live_ip": s.get("ipaddr") or None,
+                "live_subnet": int(s["subnet"]) if str(s.get("subnet") or "").isdigit() else None,
+                "mac": s.get("macaddr") or "",
+            }
+        gateways = {}
+        for g in a.call("GET", "routing/gateways") or []:
+            gateways[g["name"]] = {"name": g["name"], "interface": g.get("interface"),
+                                   "gateway": g.get("gateway"), "descr": g.get("descr") or ""}
+        routes = []
+        for r in a.call("GET", "routing/static_routes") or []:
+            routes.append({"network": r.get("network"), "gateway": r.get("gateway"),
+                           "descr": r.get("descr") or "", "disabled": bool(r.get("disabled"))})
+        rules = []
+        for r in a.call("GET", "firewall/rules") or []:
+            r = dict(r)
+            r["interface"] = iface_list(r)
+            rules.append(r)
+        try:
+            aliases = {x["name"]: x for x in (a.call("GET", "firewall/aliases") or [])}
+        except ApiError:
+            aliases = {}
+        return {
+            "hostname": host.get("hostname") or "pfsense",
+            "version": ver.get("version") or "unknown",
+            "interfaces": interfaces,
+            "gateways": gateways,
+            "routes": routes,
+            "rules": rules,
+            "aliases": aliases,
+        }
+
+    # -- helpers --------------------------------------------------------------
+    def _rules(self):
+        out = []
+        for r in self.api.call("GET", "firewall/rules") or []:
+            r = dict(r)
+            r["interface"] = iface_list(r)
+            out.append(r)
+        return out
+
+    @staticmethod
+    def _iface_positions(rules, iface):
+        return [i for i, r in enumerate(rules)
+                if iface in r["interface"] and not r.get("floating")]
+
+    # -- actions --------------------------------------------------------------
+    def execute(self, act):
+        """Run one action; return the action that undoes it (or None)."""
+        op = act["op"]
+        a = self.api
+        if op == "create_gateway":
+            a.call("POST", "routing/gateway", body={
+                "name": act["name"], "interface": act["interface"], "ipprotocol": "inet",
+                "gateway": act["gateway"], "descr": act.get("descr", "")})
+            return {"op": "delete_gateway", "name": act["name"]}
+        if op == "delete_gateway":
+            gws = a.call("GET", "routing/gateways") or []
+            for g in gws:
+                if g["name"] == act["name"]:
+                    a.call("DELETE", "routing/gateway", params={"id": g["id"]})
+                    return {"op": "create_gateway", "name": g["name"],
+                            "interface": g.get("interface"), "gateway": g.get("gateway"),
+                            "descr": g.get("descr") or ""}
+            return None
+        if op == "create_route":
+            a.call("POST", "routing/static_route", body={
+                "network": act["network"], "gateway": act["gateway"],
+                "descr": act.get("descr", "")})
+            return {"op": "delete_route", "network": act["network"], "gateway": act["gateway"]}
+        if op == "delete_route":
+            for r in a.call("GET", "routing/static_routes") or []:
+                if r.get("network") == act["network"] and r.get("gateway") == act["gateway"]:
+                    a.call("DELETE", "routing/static_route", params={"id": r["id"]})
+                    return {"op": "create_route", "network": r["network"],
+                            "gateway": r["gateway"], "descr": r.get("descr") or ""}
+            raise ApiError(f"route {act['network']} via {act['gateway']} not found")
+        if op == "patch_interface":
+            cur = None
+            for it in a.call("GET", "interfaces") or []:
+                if it.get("id") == act["id"]:
+                    cur = it
+            if cur is None:
+                raise ApiError(f"interface {act['id']} not found")
+            old = {k: cur.get(k) for k in act["fields"]}
+            a.call("PATCH", "interface", body=dict(act["fields"], id=act["id"]))
+            return {"op": "patch_interface", "id": act["id"], "fields": old}
+        if op == "create_rule":
+            rules = self._rules()
+            pos_list = self._iface_positions(rules, act["iface"])
+            place = None
+            if act.get("after"):
+                for i in pos_list:
+                    if tag_of(rules[i]) == act["after"]:
+                        place = i + 1
+                if place is None:
+                    raise ApiError(f"rule {act['after']} not found on {act['iface']}")
+            else:
+                place = pos_list[0] if pos_list else len(rules)
+            body = rule_body(act["rule"])
+            body.update({"interface": [act["iface"]], "ipprotocol": "inet",
+                         "placement": place})
+            a.call("POST", "firewall/rule", body=body)
+            return {"op": "delete_rule", "iface": act["iface"], "tag": act["tag"]}
+        if op == "delete_rule":
+            rules = self._rules()
+            prev_tag = None
+            for i in self._iface_positions(rules, act["iface"]):
+                t = tag_of(rules[i])
+                if t == act["tag"]:
+                    a.call("DELETE", "firewall/rule", params={"id": rules[i]["id"]})
+                    return {"op": "create_rule", "iface": act["iface"], "tag": act["tag"],
+                            "rule": rule_body(rules[i]), "after": prev_tag}
+                prev_tag = t
+            raise ApiError(f"rule {act['tag']} not found on {act['iface']}")
+        if op == "create_alias":
+            a.call("POST", "firewall/alias", body={
+                "name": act["name"], "type": act.get("type", "port"),
+                "address": act["address"], "descr": act.get("descr", "")})
+            return {"op": "delete_alias", "name": act["name"]}
+        if op == "delete_alias":
+            for x in a.call("GET", "firewall/aliases") or []:
+                if x["name"] == act["name"]:
+                    a.call("DELETE", "firewall/alias", params={"id": x["id"]})
+                    return {"op": "create_alias", "name": x["name"], "type": x.get("type"),
+                            "address": x.get("address"), "descr": x.get("descr") or ""}
+            raise ApiError(f"alias {act['name']} not found")
+        if op == "verify_order":
+            rules = self._rules()
+            got = [tag_of(rules[i]) for i in self._iface_positions(rules, act["iface"])]
+            want = act["tags"]
+            if got[: len(want)] != want:
+                raise ApiError(
+                    f"pfSense did not keep the managed rules in order on {act['iface']} "
+                    f"(wanted them at the top). The REST API package may not support "
+                    f"'placement'; check it on a lab firewall.")
+            return None
+        raise ApiError(f"unknown action {op}")
+
+    def apply(self, cats):
+        for c in ("interface", "routing", "firewall"):
+            if c in cats:
+                self.api.call("POST", f"{c}/apply")
+
+
+def action_category(act):
+    op = act["op"]
+    if op in ("create_rule", "delete_rule", "create_alias", "delete_alias"):
+        return "firewall"
+    if op == "patch_interface":
+        return "interface"
+    if op in ("create_route", "delete_route", "create_gateway", "delete_gateway"):
+        return "routing"
+    return None
+
+
+def is_risky(actions):
+    """Rule and interface changes can cut off access: they need a confirmed commit."""
+    return any(a["op"] in ("create_rule", "delete_rule", "patch_interface") for a in actions)
+
+
+# --------------------------------------------------------------------------
+# Planner: live + candidate -> actions
+# --------------------------------------------------------------------------
+
+def managed_rules(rules, iface, ns_re):
+    out = []
+    for r in rules:
+        if iface in r["interface"] and not r.get("floating"):
+            t = tag_of(r)
+            if t and re.match(ns_re, t):
+                out.append((t, canon_rule(r)))
+    return out
+
+
+def plan(live, cand, ns_re):
+    """cand has interfaces, gateways, routes (same shape as live) and
+    managed: {iface_id: [(tag, rule_dict), ...]} in the wanted order."""
+    acts = []
+    late = []
+    if "aliases" in cand:
+        prefix = cand.get("alias_prefix", "\x00")
+        lmine = {n: x for n, x in live["aliases"].items()
+                 if (x.get("descr") or "").startswith(prefix)}
+        for n, x in cand["aliases"].items():
+            old = lmine.get(n)
+            if old is None or list(old.get("address") or []) != list(x["address"]) \
+                    or (old.get("descr") or "") != x["descr"]:
+                if old is not None:
+                    late.append({"op": "delete_alias", "name": n})
+                acts.append({"op": "create_alias", "name": n + ("" if old is None else ""),
+                             "type": "port", "address": x["address"], "descr": x["descr"]})
+        for n in lmine:
+            if n not in cand["aliases"]:
+                late.append({"op": "delete_alias", "name": n})
+    for name, g in cand["gateways"].items():
+        if name not in live["gateways"]:
+            acts.append({"op": "create_gateway", "name": name, "interface": g["interface"],
+                         "gateway": g["gateway"], "descr": g.get("descr", "")})
+    for iid, ci in cand["interfaces"].items():
+        li = live["interfaces"][iid]
+        fields = {}
+        for f in ("enable", "ipaddr", "subnet"):
+            if ci[f] != li[f]:
+                fields[f] = ci[f]
+        if "ipaddr" in fields or "subnet" in fields:
+            fields["ipaddr"], fields["subnet"] = ci["ipaddr"], ci["subnet"]
+        if fields:
+            acts.append({"op": "patch_interface", "id": iid, "fields": fields})
+
+    def rkey(r):
+        return (r["network"], r["gateway"])
+    lk = {rkey(r): r for r in live["routes"]}
+    ck = {rkey(r): r for r in cand["routes"]}
+    for k, r in lk.items():
+        if k not in ck or ck[k].get("descr", "") != r.get("descr", ""):
+            acts.append({"op": "delete_route", "network": k[0], "gateway": k[1]})
+    for k, r in ck.items():
+        if k not in lk or lk[k].get("descr", "") != r.get("descr", ""):
+            acts.append({"op": "create_route", "network": k[0], "gateway": k[1],
+                         "descr": r.get("descr", "")})
+
+    for iid, desired in cand.get("managed", {}).items():
+        current = managed_rules(live["rules"], iid, ns_re)
+        want = [(t, canon_rule(r)) for t, r in desired]
+        if current == want:
+            continue
+        keep = [c for c in current if c in want]
+        if keep != [w for w in want if w in keep]:
+            keep = []  # order changed: rebuild the whole block
+        for item in current:
+            if item not in keep:
+                acts.append({"op": "delete_rule", "iface": iid, "tag": item[0]})
+        prev = None
+        for (t, r), w in zip(desired, want):
+            if w not in keep:
+                acts.append({"op": "create_rule", "iface": iid, "tag": t,
+                             "rule": rule_body(r), "after": prev})
+            prev = t
+        if want:
+            acts.append({"op": "verify_order", "iface": iid, "tags": [t for t, _ in want]})
+    return acts + late
+
+
+def describe_action(act, live):
+    names = {k: v["name"] for k, v in live["interfaces"].items()}
+    op = act["op"]
+    if op == "create_gateway":
+        return f"add gateway {act['name']} = {act['gateway']} on {names.get(act['interface'], act['interface'])}"
+    if op == "create_route":
+        return f"add static route {act['network']} via {act['gateway']}"
+    if op == "delete_route":
+        return f"remove static route {act['network']} via {act['gateway']}"
+    if op == "patch_interface":
+        f = ", ".join(f"{k}={v}" for k, v in act["fields"].items())
+        return f"change interface {names.get(act['id'], act['id'])}: {f}"
+    if op == "create_rule":
+        r = act["rule"]
+        port = f":{r['destination_port']}" if r.get("destination_port") else ""
+        proto = r.get("protocol") or "any"
+        return (f"add rule on {names.get(act['iface'], act['iface'])}: {r['type']} {proto} "
+                f"{r['source']} -> {r['destination']}{port}  {act['tag']}")
+    if op == "delete_rule":
+        return f"remove rule {act['tag']} from {names.get(act['iface'], act['iface'])}"
+    if op == "create_alias":
+        return f"add port alias {act['name']} = {' '.join(act['address'])}"
+    if op == "delete_alias":
+        return f"remove port alias {act['name']}"
+    if op == "verify_order":
+        return None
+    return str(act)
+
+
+# --------------------------------------------------------------------------
+# Journal, audit and commit
+# --------------------------------------------------------------------------
+
+def _safe(name):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+
+
+def audit(tool, host, event, detail=None):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    rec = {"time": now_iso(), "user": getpass.getuser(), "tool": tool, "host": host,
+           "event": event}
+    if detail is not None:
+        rec["detail"] = detail
+    with open(os.path.join(STATE_DIR, "audit.log"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+class Committer:
+    def __init__(self, backend, tool, out=print):
+        self.backend = backend
+        self.tool = tool
+        self.out = out
+        self.lock = threading.RLock()
+        self.timer = None
+        self.pending_id = None
+        os.makedirs(STATE_DIR, exist_ok=True)
+        self.path = os.path.join(STATE_DIR, f"journal-{_safe(backend.label)}.json")
+
+    # -- journal ------------------------------------------------------------
+    def journal(self):
+        if not os.path.exists(self.path):
+            return []
+        with open(self.path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def _save(self, entries):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(entries, f, indent=1)
+        os.replace(tmp, self.path)
+
+    def _update(self, eid, **fields):
+        entries = self.journal()
+        for e in entries:
+            if e["id"] == eid:
+                e.update(fields)
+        self._save(entries)
+
+    # -- commit -------------------------------------------------------------
+    def commit(self, actions, commands, comment="", confirm_minutes=None):
+        """Run actions. Returns True on success. On any failure the actions
+        already done are undone."""
+        with self.lock:
+            done, undo = [], []
+            cats = set()
+            try:
+                for act in actions:
+                    inv = self.backend.execute(act)
+                    done.append(act)
+                    if inv is not None:
+                        undo.append(inv)
+                    c = action_category(act)
+                    if c:
+                        cats.add(c)
+                self.backend.apply(cats)
+            except ApiError as e:
+                self.out(f"% Commit failed: {e}")
+                if undo:
+                    self.out("% Undoing the part that was applied...")
+                    self._undo(undo, cats)
+                audit(self.tool, self.backend.label, "commit-failed",
+                      {"error": str(e), "commands": commands})
+                return False
+            entry = {"id": uuid.uuid4().hex[:8], "time": now_iso(), "user": getpass.getuser(),
+                     "tool": self.tool, "comment": comment, "commands": commands,
+                     "actions": done, "undo": undo, "categories": sorted(cats),
+                     "state": "unconfirmed" if confirm_minutes else "committed"}
+            entries = self.journal()
+            entries.append(entry)
+            self._save(entries)
+            audit(self.tool, self.backend.label, "commit",
+                  {"id": entry["id"], "commands": commands, "confirm_minutes": confirm_minutes})
+            if confirm_minutes:
+                self.pending_id = entry["id"]
+                self.timer = threading.Timer(confirm_minutes * 60, self._expired)
+                self.timer.daemon = True
+                self.timer.start()
+            return True
+
+    def _undo(self, undo, cats):
+        ok = True
+        for inv in reversed(undo):
+            try:
+                self.backend.execute(inv)
+            except ApiError as e:
+                ok = False
+                self.out(f"% Could not undo ({e}): {inv}")
+        try:
+            self.backend.apply(cats or {"firewall", "routing", "interface"})
+        except ApiError as e:
+            ok = False
+            self.out(f"% Could not apply the undo: {e}")
+        return ok
+
+    def _expired(self):
+        with self.lock:
+            if self.pending_id is None:
+                return
+            self.out("\n% Commit was not confirmed in time: rolling it back...")
+            self.rollback(self.pending_id, reason="confirm timer expired")
+
+    def confirm(self):
+        with self.lock:
+            if self.pending_id is None:
+                return False
+            if self.timer:
+                self.timer.cancel()
+            self._update(self.pending_id, state="committed", confirmed=now_iso())
+            audit(self.tool, self.backend.label, "confirm", {"id": self.pending_id})
+            self.pending_id = None
+            self.timer = None
+            return True
+
+    def last_entry(self):
+        for e in reversed(self.journal()):
+            if e["state"] in ("committed", "unconfirmed"):
+                return e
+        return None
+
+    def rollback(self, eid=None, reason="manual"):
+        with self.lock:
+            entries = self.journal()
+            target = None
+            for e in reversed(entries):
+                if e["state"] in ("committed", "unconfirmed") and (eid is None or e["id"] == eid):
+                    target = e
+                    break
+            if target is None:
+                self.out("% Nothing to roll back.")
+                return False
+            if self.pending_id == target["id"]:
+                if self.timer:
+                    self.timer.cancel()
+                self.pending_id = None
+                self.timer = None
+            ok = self._undo(target["undo"], set(target.get("categories") or []))
+            self._update(target["id"], state="rolled-back" if ok else "rollback-failed",
+                         rolled_back=now_iso(), rollback_reason=reason)
+            audit(self.tool, self.backend.label, "rollback",
+                  {"id": target["id"], "ok": ok, "reason": reason})
+            self.out(f"% Rolled back commit {target['id']}." if ok
+                     else f"% Rollback of {target['id']} was incomplete: check the firewall.")
+            return ok
+
+
+# --------------------------------------------------------------------------
+# Shell base
+# --------------------------------------------------------------------------
+
+class ShellBase:
+    tool = "pfsense-cli"
+    ns_re = r"^$"  # tags this front end manages
+
+    def __init__(self, backend):
+        self.backend = backend
+        self.reader = LineReader()
+        self.committer = Committer(backend, self.tool, out=self._async_out)
+        self.capture = None
+        self.live = backend.load()
+        self.ops = []          # staged commands (front-end specific dicts)
+        self.op_lines = []     # the command lines that staged them
+        self.running = True
+
+    # -- output -------------------------------------------------------------
+    def p(self, text=""):
+        if self.capture is not None:
+            self.capture.extend(str(text).split("\n"))
+        else:
+            print(text)
+
+    def _async_out(self, text):
+        print(text)
+        sys.stdout.flush()
+
+    def refresh(self):
+        self.live = self.backend.load()
+
+    # -- to override --------------------------------------------------------
+    def prompt(self):
+        raise NotImplementedError
+
+    def root(self):
+        raise NotImplementedError
+
+    def before_prompt(self):
+        pass
+
+    def on_ctrl_c(self):
+        pass
+
+    def on_ctrl_z(self):
+        pass
+
+    def preprocess(self, line):
+        """Return (root, line) to use for this line (e.g. 'do', 'run')."""
+        return self.root(), line
+
+    def help_lines(self, options, partial):
+        if partial is not None:
+            return ["  ".join(w for w, _ in options)] if options else []
+        width = max((len(w) for w, _ in options), default=0)
+        return [f"  {w.ljust(width)}  {h}".rstrip() for w, h in options]
+
+    def error_lines(self, line, err, tokens):
+        if err.msg == "ambiguous":
+            return [f'% Ambiguous command:  "{line.strip()}"']
+        if err.msg == "invalid":
+            col = len(self.prompt()) + tokens[err.pos][1] if err.pos is not None and err.pos < len(tokens) else None
+            if col is not None and col < len(self.prompt()):
+                col = None
+            out = []
+            if col is not None:
+                out.append(" " * col + "^")
+            out.append("% Invalid input detected at '^' marker.")
+            return out
+        if err.msg == "incomplete":
+            return ["% Incomplete command."]
+        if err.pos is not None and err.pos < len(tokens):
+            col = len(self.prompt()) + tokens[err.pos][1]
+            return [" " * col + "^", err.msg]
+        return [err.msg]
+
+    # -- help / completion --------------------------------------------------
+    def show_help(self, buf):
+        root, text = self.preprocess(buf)
+        offset = len(buf) - len(text)
+        toks = split_tokens(text)
+        partial = None
+        if toks and not text.endswith(" "):
+            partial = toks[-1][0]
+            toks = toks[:-1]
+        words = [t for t, _ in toks]
+        try:
+            w = walk(root, words)
+            if w.node.custom is not None:
+                opts = w.node.custom.options(w.rest, partial)
+            else:
+                opts = node_options(w.node, partial)
+        except CliError as e:
+            for l in self.error_lines(buf, e, [(t, s + offset) for t, s in toks]):
+                print(l)
+            return
+        if not opts:
+            print("% Unrecognized command")
+            return
+        for l in self.help_lines(opts, partial):
+            print(l)
+
+    def complete(self, buf):
+        root, text = self.preprocess(buf)
+        if not text or text.endswith(" "):
+            return None
+        toks = split_tokens(text)
+        partial = toks[-1][0]
+        try:
+            w = walk(root, [t for t, _ in toks[:-1]])
+            if w.node.custom is not None:
+                opts = w.node.custom.options(w.rest, partial)
+            else:
+                opts = node_options(w.node, partial)
+        except CliError:
+            return None
+        words = [o for o, _ in opts if not o.startswith("<") and not o.isupper()
+                 and o != "A.B.C.D"]
+        if len(words) == 1:
+            return buf[: len(buf) - len(partial)] + words[0] + " "
+        return None
+
+    # -- execute ------------------------------------------------------------
+    def execute(self, line):
+        filt = None
+        if " | " in line:
+            line, filt = line.split(" | ", 1)
+        root, text = self.preprocess(line)
+        offset = len(line) - len(text)
+        toks = split_tokens(text)
+        if not toks:
+            return
+        if filt is not None:
+            self.capture = []
+        try:
+            try:
+                w = walk(root, [t for t, _ in toks])
+                vals = list(w.vals)
+                if w.node.custom is not None:
+                    vals.append(w.node.custom.parse(w.rest, w.rest_index))
+                if w.node.func is None:
+                    raise CliError("incomplete")
+                w.node.func(vals, w.kws)
+            except CliError as e:
+                shifted = [(t, s + offset) for t, s in toks]
+                for l in self.error_lines(line, e, shifted):
+                    self.p(l)
+            except ApiError as e:
+                self.p(f"% pfSense API error: {e}")
+        finally:
+            if filt is not None:
+                lines, self.capture = self.capture, None
+                for l in self.apply_filter(lines, filt):
+                    print(l)
+
+    def apply_filter(self, lines, filt):
+        parts = filt.split(None, 1)
+        if not parts:
+            return lines
+        how = parts[0].lower()
+        pat = parts[1] if len(parts) > 1 else ""
+        try:
+            rx = re.compile(pat)
+        except re.error:
+            return ["% Invalid regular expression"]
+        for name in ("include", "exclude", "begin", "match"):
+            if name.startswith(how):
+                how = name
+                break
+        if how in ("include", "match"):
+            return [l for l in lines if rx.search(l)]
+        if how == "exclude":
+            return [l for l in lines if not rx.search(l)]
+        if how == "begin":
+            for i, l in enumerate(lines):
+                if rx.search(l):
+                    return lines[i:]
+            return []
+        return ["% Unknown filter " + how]
+
+    # -- loop ---------------------------------------------------------------
+    def loop(self):
+        while self.running:
+            self.before_prompt()
+            try:
+                line = self.reader.read(self.prompt(), self.show_help, self.complete)
+            except EOFError:
+                break
+            except KeyboardInterrupt:
+                line = "\x03"
+            if line is None:
+                continue
+            if line == "\x03":
+                self.on_ctrl_c()
+                continue
+            if line == "\x1a":
+                self.on_ctrl_z()
+                continue
+            if line.strip().startswith("!"):
+                continue
+            self.execute(line)
+        self.on_exit()
+
+    def on_exit(self):
+        if self.committer.pending_id:
+            print("% A commit is waiting for confirmation.")
+            if ask("Keep it (confirm) instead of rolling it back? [y/N] ", default="n"):
+                self.committer.confirm()
+                print("% Confirmed.")
+            else:
+                self.committer.rollback(self.committer.pending_id, reason="session ended")
+        if self.ops:
+            print(f"% {len(self.ops)} staged change(s) were not committed and are discarded.")
+        audit(self.tool, self.backend.label, "logout")
+
+
+def connect(args, tool):
+    """Build a Backend from common command-line arguments."""
+    if args.mock:
+        api = MockAPI(args.mock_state, honor_placement=not args.mock_no_placement)
+        return Backend(api, "mock" if not args.mock_state else "mock-" + os.path.basename(args.mock_state))
+    if not args.host:
+        raise SystemExit("--host is required (or use --mock)")
+    key = os.environ.get("PFSENSE_API_KEY")
+    if args.key_file:
+        with open(args.key_file, encoding="utf-8") as f:
+            key = f.read().strip()
+    if not key:
+        key = getpass.getpass(f"API key for {args.host}: ")
+    verify = False if args.insecure else (args.ca_cert or True)
+    return Backend(RestAPI(args.host, key, verify=verify), args.host)
+
+
+def add_common_args(p):
+    p.add_argument("--host", help="pfSense address, e.g. 192.168.10.1")
+    p.add_argument("--key-file", help="file holding your pfSense API key "
+                   "(default: PFSENSE_API_KEY, or a prompt)")
+    p.add_argument("--ca-cert", help="CA or certificate file to verify the firewall's HTTPS")
+    p.add_argument("--insecure", action="store_true",
+                   help="do not verify the firewall's HTTPS certificate (self-signed)")
+    p.add_argument("--mock", action="store_true", help="use a built-in lab firewall, no network")
+    p.add_argument("--mock-state", help="with --mock: keep the lab firewall in this JSON file")
+    p.add_argument("--mock-no-placement", action="store_true", help=argparse_suppress())
+
+
+def argparse_suppress():
+    import argparse
+    return argparse.SUPPRESS
