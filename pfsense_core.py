@@ -619,6 +619,23 @@ MOCK_EXTRA = {
              "expires": "Permanent", "permanent": True, "hostname": "?"}],
     "revisions": [{"time": 1796900000, "description": "admin@192.168.10.50: Saved rule",
                    "version": "24.6", "filesize": 16000}],
+    "natmode": {"mode": "automatic"},
+    "port_forwards": [], "outbound_nat": [], "host_overrides": [], "dhcp_static": [],
+    "dhcp_servers": [{"id": "lan", "interface": "lan", "enable": True,
+                      "range_from": "192.168.10.100", "range_to": "192.168.10.199",
+                      "gateway": None, "dnsserver": None, "domain": None,
+                      "defaultleasetime": 7200}],
+    "leases": [{"ip": "192.168.10.101", "mac": "02:00:00:00:10:01", "hostname": "laptop1",
+                "starts": "2026/12/10 08:00:00", "ends": "2026/12/10 10:00:00",
+                "active_status": "active", "online_status": "active/online"}],
+    "states": [{"interface": "mvneta1", "protocol": "tcp", "direction": "in",
+                "source": "192.168.10.50:50123", "destination": "192.168.20.40:443",
+                "state": "ESTABLISHED:ESTABLISHED", "age": "00:01:10", "bytes_total": 52000}],
+    "carp": {"enable": False, "maintenance_mode": False},
+    "fwlog": ["Dec 10 09:10:00 lab-fw filterlog[1]: 5,,,1000000001,mvneta0,match,pass,in,4,0x0,,"
+              "64,1,0,DF,6,tcp,60,198.51.100.7,203.0.113.3,40000,443,0",
+              "Dec 10 09:11:00 lab-fw filterlog[1]: 9,,,1000000103,mvneta0,match,block,in,4,0x0,,"
+              "64,1,0,DF,6,tcp,60,198.51.100.66,203.0.113.3,51515,22,0"],
     "syslog": ["Dec 10 09:00:01 lab-fw sshd[100]: Accepted publickey for admin",
                "Dec 10 09:05:12 lab-fw check_reload_status[519]: Reloading filter"],
 }
@@ -655,7 +672,48 @@ class MockAPI:
         db = self.db
         body = copy.deepcopy(body) if body else {}
         params = params or {}
+        lists = {"firewall/nat/port_forward": "port_forwards",
+                 "firewall/nat/outbound/mapping": "outbound_nat",
+                 "services/dns_resolver/host_override": "host_overrides",
+                 "services/dhcp_server/static_mapping": "dhcp_static",
+                 "services/dhcp_server": "dhcp_servers"}
+        if path in lists and method in ("POST", "PATCH", "DELETE"):
+            items = db[lists[path]]
+            if method == "POST":
+                body.pop("id", None)
+                items.append(body)
+                self._save()
+                return body
+            ident = body.get("id") if method == "PATCH" else params.get("id")
+            hit = None
+            for i, x in enumerate(items):
+                if x.get("id", i) == ident or str(i) == str(ident):
+                    hit = i
+                    break
+            if hit is None:
+                raise ApiError(f"{method} {path}: no object with id {ident} (mock)")
+            if method == "DELETE":
+                gone = items.pop(hit)
+                self._save()
+                return gone
+            for k2, v2 in body.items():
+                if k2 not in ("id", "parent_id"):
+                    items[hit][k2] = v2
+            self._save()
+            return items[hit]
+        if method == "PATCH" and path == "firewall/alias":
+            for i, x in enumerate(db["aliases"]):
+                if i == body.get("id"):
+                    x.update({k2: v2 for k2, v2 in body.items() if k2 != "id"})
+                    self._save()
+                    return x
+            raise ApiError("PATCH firewall/alias: no such alias (mock)")
+        if method == "DELETE" and path == "firewall/state":
+            db["states"].pop(int(params.get("id", -1)))
+            self._save()
+            return {}
         singles = {"system/dns": "dns", "system/timezone": "timezone",
+                   "firewall/nat/outbound/mode": "natmode",
                    "status/logs/settings": "logsettings", "system/hostname": "hostname"}
         if method == "PATCH" and path in singles:
             db[singles[path]].update(body)
@@ -690,6 +748,34 @@ class MockAPI:
                 out = (f"traceroute to {dest} ({dest}), 15 hops max, 40 byte packets\n"
                        f" 1  203.0.113.1  0.512 ms  0.433 ms  0.401 ms\n"
                        f" 2  {dest}  1.201 ms  1.115 ms  1.090 ms")
+            elif cmd.startswith("pfctl -k"):
+                hosts = re.findall(r"-k (\S+)", cmd)
+                before = len(db["states"])
+                def hit(st):
+                    s_ip = st["source"].split(":")[0]
+                    d_ip = st["destination"].split(":")[0]
+                    if len(hosts) == 1:
+                        return s_ip == hosts[0]
+                    return (hosts[0] == "0.0.0.0/0" or s_ip == hosts[0]) and d_ip == hosts[1]
+                db["states"] = [st for st in db["states"] if not hit(st)]
+                self._save()
+                out = f"killed {before - len(db['states'])} states from 1 sources and 0 destinations"
+            elif cmd == "pfctl -vvsr":
+                lines = []
+                for i, r in enumerate(db["rules"]):
+                    lines.append(f"@{i} {r.get('type', 'pass')} quick ridentifier {r.get('tracker')}")
+                    n = db.setdefault("counters", {}).get(str(r.get("tracker")), 7 * (i + 1))
+                    lines.append(f"  [ Evaluations: 99  Packets: {n}  Bytes: 0  States: 0 ]")
+                out = "\n".join(lines)
+            elif cmd == "pfctl -z":
+                db["counters"] = {str(r.get("tracker")): 0 for r in db["rules"]}
+                self._save()
+                out = "pf: counters zeroed"
+            elif cmd == "pfctl -F states":
+                n = len(db["states"])
+                db["states"] = []
+                self._save()
+                out = f"{n} states cleared"
             elif cmd.startswith("ntpq"):
                 out = ("     remote           refid      st t when poll reach   delay   offset  jitter\n"
                        "==============================================================================\n"
@@ -711,7 +797,20 @@ class MockAPI:
                 "status/services": lambda: self._with_ids(db["services"]),
                 "diagnostics/arp_table": lambda: self._with_ids(db["arp"]),
                 "diagnostics/config_history/revisions": lambda: self._with_ids(db["revisions"]),
-                "services/dns_resolver/host_overrides": lambda: [],
+                "services/dns_resolver/host_overrides": lambda: self._with_ids(db["host_overrides"]),
+                "firewall/nat/outbound/mode": lambda: db["natmode"],
+                "firewall/nat/port_forwards": lambda: self._with_ids(db["port_forwards"]),
+                "firewall/nat/outbound/mappings": lambda: self._with_ids(db["outbound_nat"]),
+                "services/dhcp_server/static_mappings": lambda: self._with_ids(db["dhcp_static"]),
+                "services/dhcp_servers": lambda: copy.deepcopy(db["dhcp_servers"]),
+                "status/dhcp_server/leases": lambda: self._with_ids(db["leases"]),
+                "firewall/states": lambda: self._with_ids(db["states"]),
+                "firewall/states/size": lambda: {"maximumstates": 100000,
+                                                 "currentstates": len(db["states"])},
+                "status/carp": lambda: db["carp"],
+                "status/ipsec/sas": lambda: [],
+                "status/logs/firewall": lambda: [{"id": i, "text": t}
+                                                 for i, t in enumerate(db["fwlog"])],
                 "status/logs/system": lambda: [{"id": i, "text": t}
                                                for i, t in enumerate(db["syslog"])],
                 "system/hostname": lambda: db["hostname"],
@@ -835,7 +934,9 @@ class Backend:
         except ApiError:
             aliases = {}
         settings = {"hostname": {"hostname": host.get("hostname"), "domain": host.get("domain")}}
-        for key, path, fields in SETTING_PATHS[1:]:
+        for key, path, fields in SETTING_PATHS:
+            if key == "hostname":
+                continue
             try:
                 d = a.call("GET", path) or {}
                 settings[key] = {f: d.get(f) for f in fields}
@@ -846,7 +947,14 @@ class Backend:
                                for t in (a.call("GET", "services/ntp/time_servers") or [])]
         except ApiError:
             settings["ntp"] = None
+        objects = {}
+        for kind, spec in OBJ_KINDS.items():
+            try:
+                objects[kind] = list(a.call("GET", spec["list"]) or [])
+            except ApiError:
+                objects[kind] = None
         return {
+            "objects": objects,
             "settings": settings,
             "hostname": host.get("hostname") or "pfsense",
             "version": ver.get("version") or "unknown",
@@ -978,6 +1086,28 @@ class Backend:
                     return {"op": "create_ntp", "server": {
                         k: t.get(k) for k in ("timeserver", "type", "prefer", "noselect")}}
             raise ApiError(f"time server {act['timeserver']} not found")
+        if op in ("create_obj", "delete_obj", "patch_obj"):
+            spec = OBJ_KINDS[act["kind"]]
+            if op == "create_obj":
+                a.call("POST", spec["item"], body=act["body"])
+                return {"op": "delete_obj", "kind": act["kind"], "key": act["key"]}
+            for x in a.call("GET", spec["list"]) or []:
+                if spec["key"](x) != act["key"]:
+                    continue
+                params = {"id": x["id"]}
+                if "parent_id" in x:
+                    params["parent_id"] = x["parent_id"]
+                if op == "delete_obj":
+                    a.call("DELETE", spec["item"], params=params)
+                    return {"op": "create_obj", "kind": act["kind"], "key": act["key"],
+                            "body": obj_body(act["kind"], x)}
+                old = {f: x.get(f) for f in act["fields"]}
+                body = dict(act["fields"], id=x["id"])
+                if "parent_id" in x:
+                    body["parent_id"] = x["parent_id"]
+                a.call("PATCH", spec["item"], body=body)
+                return {"op": "patch_obj", "kind": act["kind"], "key": act["key"], "fields": old}
+            raise ApiError(f"{act['kind']} {act['key']} not found")
         if op == "verify_order":
             rules = self._rules()
             got = [tag_of(rules[i]) for i in self._iface_positions(rules, act["iface"])]
@@ -991,7 +1121,8 @@ class Backend:
         raise ApiError(f"unknown action {op}")
 
     def apply(self, cats):
-        for c in ("interface", "routing", "firewall"):
+        order = ["interface", "routing", "firewall"]
+        for c in order + sorted(c for c in cats if c not in order):
             if c in cats:
                 self.api.call("POST", f"{c}/apply")
 
@@ -1004,12 +1135,20 @@ def action_category(act):
         return "interface"
     if op in ("create_route", "delete_route", "create_gateway", "delete_gateway"):
         return "routing"
+    if op in ("create_obj", "delete_obj", "patch_obj"):
+        return OBJ_KINDS[act["kind"]]["apply"]
+    if op == "patch_setting" and act["path"].startswith("firewall/"):
+        return "firewall"
     return None
 
 
 def is_risky(actions):
     """Rule and interface changes can cut off access: they need a confirmed commit."""
-    return any(a["op"] in ("create_rule", "delete_rule", "patch_interface") for a in actions)
+    return any(a["op"] in ("create_rule", "delete_rule", "patch_interface") or
+               (a["op"] in ("create_obj", "delete_obj", "patch_obj")
+                and a["kind"] in ("port_forward", "outbound_nat"))
+               or (a["op"] == "patch_setting" and a.get("label") == "natmode")
+               for a in actions)
 
 
 # --------------------------------------------------------------------------
@@ -1018,8 +1157,59 @@ def is_risky(actions):
 
 AUTO_GW_DESCR = "added by "  # gateways the tools create for a new next hop
 
+
+def _descr_key(x):
+    return tag_of(x) or None
+
+
+# Lists in the REST API that front ends can manage as whole objects.
+# key: how an object is named; fields: what the tools compare and write;
+# apply: the apply endpoint prefix (None = applied by the API call itself).
+OBJ_KINDS = {
+    "alias": {"list": "firewall/aliases", "item": "firewall/alias", "apply": "firewall",
+              "key": lambda x: x.get("name"), "fields": ("name", "type", "address", "descr")},
+    "port_forward": {"list": "firewall/nat/port_forwards", "item": "firewall/nat/port_forward",
+                     "apply": "firewall", "key": _descr_key,
+                     "fields": ("interface", "ipprotocol", "protocol", "source", "source_port",
+                                "destination", "destination_port", "target", "local_port",
+                                "descr", "disabled", "associated_rule_id")},
+    "outbound_nat": {"list": "firewall/nat/outbound/mappings",
+                     "item": "firewall/nat/outbound/mapping", "apply": "firewall",
+                     "key": _descr_key,
+                     "fields": ("interface", "protocol", "source", "source_port", "destination",
+                                "destination_port", "target", "static_nat_port", "descr",
+                                "disabled")},
+    "host_override": {"list": "services/dns_resolver/host_overrides",
+                      "item": "services/dns_resolver/host_override",
+                      "apply": "services/dns_resolver",
+                      "key": lambda x: f"{x.get('host')}.{x.get('domain')}".lower(),
+                      "fields": ("host", "domain", "ip", "descr")},
+    "dhcp_static": {"list": "services/dhcp_server/static_mappings",
+                    "item": "services/dhcp_server/static_mapping",
+                    "apply": "services/dhcp_server",
+                    "key": lambda x: (x.get("mac") or "").lower(),
+                    "fields": ("parent_id", "mac", "ipaddr", "hostname", "descr")},
+    "dhcp_server": {"list": "services/dhcp_servers", "item": "services/dhcp_server",
+                    "apply": "services/dhcp_server", "key": lambda x: x.get("id"),
+                    "fields": ("enable", "range_from", "range_to", "gateway", "dnsserver",
+                               "domain", "defaultleasetime"), "patch_only": True},
+}
+
+
+def _norm(v):
+    if v in ("", [], None):
+        return None
+    if isinstance(v, list):
+        return [str(x) for x in v]
+    return v
+
+
+def obj_body(kind, x):
+    return {f: x.get(f) for f in OBJ_KINDS[kind]["fields"] if f in x}
+
 # (key in live["settings"], API path, fields the tools read and write)
 SETTING_PATHS = [
+    ("natmode", "firewall/nat/outbound/mode", ("mode",)),
     ("hostname", "system/hostname", ("hostname", "domain")),
     ("dns", "system/dns", ("dnsserver",)),
     ("timezone", "system/timezone", ("timezone",)),
@@ -1058,6 +1248,38 @@ def plan(live, cand, ns_re):
         for n in lmine:
             if n not in cand["aliases"]:
                 late.append({"op": "delete_alias", "name": n})
+    for kind, want in (cand.get("objects") or {}).items():
+        spec = OBJ_KINDS[kind]
+        have = (live.get("objects") or {}).get(kind)
+        if have is None:
+            if want.get("items"):
+                raise ApiError(f"this firewall's REST API does not offer {spec['list']}")
+            continue
+        own = want.get("owned", lambda x: True)
+        lmine = {spec["key"](x): x for x in have if own(x)}
+        items = want.get("items", {})
+        order = want.get("order", {})
+        creates, deletes = [], []
+        for key, body in items.items():
+            old = lmine.get(key)
+            if old is None:
+                if spec.get("patch_only"):
+                    continue
+                creates.append({"op": "create_obj", "kind": kind, "key": key, "body": body})
+                continue
+            fields = {f: v for f, v in body.items()
+                      if f in spec["fields"] and _norm(old.get(f)) != _norm(v)}
+            if fields:
+                acts.append({"op": "patch_obj", "kind": kind, "key": key, "fields": fields})
+        if not spec.get("patch_only"):
+            for key in lmine:
+                if key not in items:
+                    deletes.append({"op": "delete_obj", "kind": kind, "key": key})
+        ofn = want.get("order_fn", lambda x: 0)
+        creates.sort(key=lambda x: order.get(x["key"], ofn(x["body"])))
+        deletes.sort(key=lambda x: -ofn(lmine[x["key"]]))
+        acts.extend(creates)
+        late[:0] = deletes
     ls, cs = live.get("settings"), cand.get("settings")
     if ls and cs:
         for key, path, _ in SETTING_PATHS:
@@ -1138,6 +1360,29 @@ def describe_action(act, live):
     op = act["op"]
     if op == "create_gateway":
         return f"add gateway {act['name']} = {act['gateway']} on {names.get(act['interface'], act['interface'])}"
+    if op in ("create_obj", "delete_obj", "patch_obj"):
+        label = {"alias": "object", "port_forward": "port forward (destination NAT)",
+                 "outbound_nat": "outbound NAT mapping", "host_override": "DNS host override",
+                 "dhcp_static": "DHCP reservation", "dhcp_server": "DHCP server"}[act["kind"]]
+        if op == "create_obj":
+            b = act["body"]
+            extra = ""
+            if act["kind"] == "alias":
+                extra = f" ({b.get('type')}: {' '.join(b.get('address') or [])})"
+            elif act["kind"] == "port_forward":
+                extra = (f": {b.get('protocol')} {b.get('destination')}:{b.get('destination_port')}"
+                         f" on {b.get('interface')} -> {b.get('target')}:{b.get('local_port')}")
+            elif act["kind"] == "outbound_nat":
+                extra = f": {b.get('source')} out {b.get('interface')} as {b.get('target')}"
+            elif act["kind"] == "host_override":
+                extra = f" = {' '.join(b.get('ip') or [])}"
+            elif act["kind"] == "dhcp_static":
+                extra = f" = {b.get('ipaddr')}"
+            return f"add {label} {act['key']}{extra}"
+        if op == "delete_obj":
+            return f"remove {label} {act['key']}"
+        f = ", ".join(f"{k}={v}" for k, v in act["fields"].items())
+        return f"change {label} {act['key']}: {f}"
     if op == "patch_setting":
         f = ", ".join(f"{k}={v}" for k, v in act["fields"].items())
         return f"change system setting ({act.get('label') or act['path']}): {f}"
@@ -1221,22 +1466,27 @@ class Committer:
         self._save(entries)
 
     # -- commit -------------------------------------------------------------
-    def commit(self, actions, commands, comment="", confirm_minutes=None):
+    def commit(self, actions, commands, comment="", confirm_minutes=None, progress=None):
         """Run actions. Returns True on success. On any failure the actions
         already done are undone."""
         with self.lock:
             done, undo = [], []
             cats = set()
             try:
-                for act in actions:
+                for i, act in enumerate(actions):
                     inv = self.backend.execute(act)
                     done.append(act)
+                    if progress:
+                        progress(i + 1, len(actions) + 1)
                     if inv is not None:
                         undo.append(inv)
                     c = action_category(act)
                     if c:
                         cats.add(c)
                 self.backend.apply(cats)
+                self._drop_denied(done)
+                if progress:
+                    progress(len(actions) + 1, len(actions) + 1)
             except ApiError as e:
                 self.out(f"% Commit failed: {e}")
                 if undo:
@@ -1260,6 +1510,47 @@ class Committer:
                 self.timer.daemon = True
                 self.timer.start()
             return True
+
+    def _drop_denied(self, done):
+        """A new deny or block entry also ends the connections it covers that are already
+        open, as an IOS ACL does to every packet and PAN-OS does by session rematch.
+        pf would otherwise keep those states alive."""
+        pairs = set()
+        aliases = None
+        for act in done:
+            if act["op"] != "create_rule" or act["rule"].get("type") not in ("block", "reject"):
+                continue
+            r = act["rule"]
+            ends = []
+            for side in ("source", "destination"):
+                v = (r.get(side) or "any").lstrip("!")
+                if parse_ip(v) or parse_cidr(v):
+                    ends.append([v])
+                elif v == "any" or ":" in v or v in self._iface_ids():
+                    ends.append([None])
+                else:
+                    if aliases is None:
+                        aliases = {x.get("name"): x for x in self.backend.get("firewall/aliases") or []}
+                    al = aliases.get(v) or {}
+                    got = [x for x in al.get("address") or [] if parse_ip(x) or parse_cidr(x)]
+                    ends.append(got or [None])
+            for src in ends[0]:
+                for dst in ends[1]:
+                    if src or dst:
+                        pairs.add((src, dst))
+        total = 0
+        for src, dst in sorted(pairs, key=str):
+            try:
+                total += kill_states(self.backend, src, dst)
+            except (ApiError, CliError) as e:
+                self.out(f"% Could not end open connections for {src or 'any'} -> {dst or 'any'}: {e}")
+        if total:
+            self.out(f"Ended {total} open connection(s) that the new deny entries match.")
+
+    def _iface_ids(self):
+        if not hasattr(self, "_ifids"):
+            self._ifids = {i.get("id") for i in self.backend.get("interfaces") or []}
+        return self._ifids
 
     def _undo(self, undo, cats):
         ok = True
@@ -1295,13 +1586,28 @@ class Committer:
             self.timer = None
             return True
 
+    def last_id(self):
+        e = self.last_entry()
+        return e["id"] if e else ""
+
+    def rollback_since(self, mark, reason="manual"):
+        """Undo, newest first, every commit made after the commit with id mark ("" = all)."""
+        with self.lock:
+            ids = [e["id"] for e in self.journal()]
+            start = ids.index(mark) + 1 if mark in ids else 0
+            todo = [e for e in self.journal()[start:] if e["state"] in ("committed", "unconfirmed")]
+            ok = True
+            for e in reversed(todo):
+                ok = self.rollback(e["id"], reason=reason, quiet=True) and ok
+            return len(todo), ok
+
     def last_entry(self):
         for e in reversed(self.journal()):
             if e["state"] in ("committed", "unconfirmed"):
                 return e
         return None
 
-    def rollback(self, eid=None, reason="manual"):
+    def rollback(self, eid=None, reason="manual", quiet=False):
         with self.lock:
             entries = self.journal()
             target = None
@@ -1322,9 +1628,126 @@ class Committer:
                          rolled_back=now_iso(), rollback_reason=reason)
             audit(self.tool, self.backend.label, "rollback",
                   {"id": target["id"], "ok": ok, "reason": reason})
-            self.out(f"% Rolled back commit {target['id']}." if ok
-                     else f"% Rollback of {target['id']} was incomplete: check the firewall.")
+            if not ok or not quiet:
+                self.out(f"% Rolled back commit {target['id']}." if ok
+                         else f"% Rollback of {target['id']} was incomplete: check the firewall.")
             return ok
+
+
+# --------------------------------------------------------------------------
+# Monitoring helpers shared by both front ends
+# --------------------------------------------------------------------------
+
+FILTERLOG_RE = re.compile(r"^(\w+\s+\d+ [\d:]+) \S+ filterlog\[\d+\]: (.*)$")
+
+
+def parse_filterlog(text):
+    """One pfSense filterlog line -> dict, or None for lines it cannot read (IPv6 too)."""
+    mt = FILTERLOG_RE.match(text or "")
+    if not mt:
+        return None
+    f = mt.group(2).split(",")
+    if len(f) < 20 or f[8] != "4":
+        return None
+    out = {"time": mt.group(1), "tracker": f[3], "hwif": f[4], "action": f[6],
+           "direction": f[7], "proto": f[16], "src": f[18], "dst": f[19],
+           "sport": None, "dport": None}
+    if f[16] in ("tcp", "udp") and len(f) > 21:
+        out["sport"], out["dport"] = f[20], f[21]
+    return out
+
+
+def firewall_log(backend, limit=500):
+    rows = []
+    for e in backend.get("status/logs/firewall", {"limit": limit}) or []:
+        x = parse_filterlog(e.get("text", ""))
+        if x:
+            rows.append(x)
+    return rows
+
+
+def kill_states(backend, src=None, dst=None):
+    """Kill pf states from src (and to dst). Exact and atomic, unlike deleting by list id."""
+    for x in (src, dst):
+        if x is not None and not (parse_ip(x) or parse_cidr(x)):
+            raise CliError(f"% {x} is not an address or network.")
+    if src is None and dst is None:
+        cmd = "pfctl -F states"
+    elif dst is None:
+        cmd = f"pfctl -k {src}"
+    else:
+        cmd = f"pfctl -k {src or '0.0.0.0/0'} -k {dst}"
+    out = (backend.post("diagnostics/command_prompt", {"command": cmd}, timeout=60) or {}).get("output", "")
+    if dst is None and src is not None:
+        out2 = (backend.post("diagnostics/command_prompt",
+                             {"command": f"pfctl -k 0.0.0.0/0 -k {src}"}, timeout=60) or {}).get("output", "")
+        out = out + "\n" + out2
+    n = sum(int(m) for m in re.findall(r"killed (\d+) states", out))
+    if cmd == "pfctl -F states":
+        m = re.search(r"(\d+) states cleared", out)
+        n = int(m.group(1)) if m else n
+    audit("pfsense-cli", backend.label, "kill-states", {"src": src, "dst": dst, "count": n})
+    return n
+
+
+def rule_counters(backend, labels=None):
+    """{tracker: packets} from pf's per-rule counters (pfctl -vvsr). Fills labels with
+    {tracker: description} for every rule, pfSense's own built-in rules too."""
+    out = (backend.post("diagnostics/command_prompt", {"command": "pfctl -vvsr"}, timeout=60)
+           or {}).get("output", "")
+    counts, cur = {}, None
+    for line in out.splitlines():
+        m = re.search(r"ridentifier (\d+)", line)
+        if line.startswith("@"):
+            cur = m.group(1) if m else None
+            lb = re.search(r'label "(?:descr=)?([^"]*)"', line)
+            if cur and lb and labels is not None:
+                labels.setdefault(cur, lb.group(1))
+        elif cur and "Packets:" in line:
+            m2 = re.search(r"Packets:\s*(\d+)", line)
+            if m2:
+                counts[cur] = counts.get(cur, 0) + int(m2.group(1))
+            cur = None
+    return counts
+
+
+def clear_rule_counters(backend):
+    backend.post("diagnostics/command_prompt", {"command": "pfctl -z"}, timeout=60)
+    audit("pfsense-cli", backend.label, "clear-counters", {})
+
+
+def watch_log(backend, emit, interval=3.0, show_system=False):
+    """Print new firewall (and system) log lines until Ctrl+C."""
+    import time
+    seen = set()
+    for e in backend.get("status/logs/firewall", {"limit": 200}) or []:
+        seen.add(e.get("text"))
+    if show_system:
+        for e in backend.get("status/logs/system", {"limit": 200}) or []:
+            seen.add(e.get("text"))
+    try:
+        while True:
+            time.sleep(interval)
+            new = []
+            for e in reversed(backend.get("status/logs/firewall", {"limit": 200}) or []):
+                t = e.get("text")
+                if t not in seen:
+                    seen.add(t)
+                    x = parse_filterlog(t)
+                    if x:
+                        new.append(("fw", x))
+            if show_system:
+                for e in reversed(backend.get("status/logs/system", {"limit": 50}) or []):
+                    t = e.get("text")
+                    if t not in seen:
+                        seen.add(t)
+                        new.append(("sys", t))
+            for kind, x in new:
+                emit(kind, x)
+            if len(seen) > 5000:
+                seen = set(list(seen)[-2000:])
+    except KeyboardInterrupt:
+        return
 
 
 # --------------------------------------------------------------------------
@@ -1394,6 +1817,36 @@ class ShellBase:
                 step = n - 1
             else:
                 break
+
+    def working(self, text="Working"):
+        """A progress line while a slow API call runs; erased when it ends. Terminals only."""
+        shell = self
+
+        class _W:
+            def __enter__(self):
+                self.stop = threading.Event()
+                if not (sys.stdout.isatty() and shell.capture is None):
+                    return self
+                shell.flush()
+
+                def spin():
+                    n = 0
+                    while not self.stop.wait(0.4):
+                        n += 1
+                        sys.stdout.write(f"\r{text}{'.' * (n % 4):<3}")
+                        sys.stdout.flush()
+                    sys.stdout.write("\r" + " " * (len(text) + 4) + "\r")
+                    sys.stdout.flush()
+                self.t = threading.Thread(target=spin, daemon=True)
+                self.t.start()
+                return self
+
+            def __exit__(self, *a):
+                self.stop.set()
+                if getattr(self, "t", None):
+                    self.t.join()
+                return False
+        return _W()
 
     def _async_out(self, text):
         if self.out_buf and threading.current_thread() is threading.main_thread():

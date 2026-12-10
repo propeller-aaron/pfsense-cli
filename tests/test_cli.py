@@ -38,17 +38,23 @@ class Session:
         return [r["descr"] for r in db["rules"] if iface in r["interface"]]
 
 
+def db_of(s):
+    with open(s.state, encoding="utf-8") as f:
+        return json.load(f)
+
+
 class IosTests(unittest.TestCase):
     def test_system_settings_diagnostics_and_line(self):
         s = Session()
         out = s.run("ios_pfsense.py", [
             "terminal length 0", "ping 192.168.10.50 repeat 3", "ping 192.0.2.1 repeat 2",
-            "traceroute 8.8.8.8", "en", "show arp", "show ntp status", "show logging",
+            "traceroute 8.8.8.8", "en", "write memory", "show arp", "show ntp status",
+            "show logging",
             "conf t", "hostname edge-fw", "ip domain-name example.net", "ip name-server 8.8.8.8",
             "ntp server 192.0.2.10 prefer", "logging host 192.168.10.60",
             "clock timezone MST -7", "banner motd hello", "line vty 0 4", "exec-timeout 15 0",
-            "exit", "alias exec sib show ip interface brief", "end", "write memory", "",
-            "show running-config", "sib", "dir", "exit"])
+            "exit", "alias exec sib show ip interface brief", "end",
+            "show running-config", "sib", "dir", "commit", "exit"])
         self.assertIn("!!!", out)
         self.assertIn("Success rate is 0 percent (0/2)", out)
         self.assertIn("  2 8.8.8.8", out)
@@ -56,49 +62,52 @@ class IosTests(unittest.TestCase):
         self.assertIn("Clock is synchronized, stratum 2", out)
         self.assertIn("Accepted publickey", out)
         self.assertIn("Not available on pfSense", out)
-        self.assertIn("edge-fw#", out)
+        self.assertIn("edge-fw(config)#", out)   # applied at once, as on IOS
+        self.assertIn("% Invalid input detected", out)   # there is no 'commit' on IOS
         for line in ("hostname edge-fw", "clock timezone Etc/GMT+7", "ip domain name example.net",
                      "ip name-server 8.8.8.8", "logging host 192.168.10.60",
                      "ntp server 192.0.2.10 prefer", " exec-timeout 15 0",
                      "alias exec sib show ip interface brief"):
             self.assertIn(line, out)
         self.assertIn("WAN2                   unassigned", out)
-        with open(s.state, encoding="utf-8") as f:
-            db = json.load(f)
+        db = db_of(s)
         self.assertEqual(db["hostname"]["hostname"], "edge-fw")
         self.assertEqual(db["timezone"]["timezone"], "Etc/GMT+7")
         self.assertTrue(db["logsettings"]["enableremotelogging"])
-        out = s.run("ios_pfsense.py", ["en", "rollback", "", "show run | include hostname",
-                                       "exit"])
+        out = s.run("ios_pfsense.py", ["en", "show startup-config | include ^!   ",
+                                       "configure replace nvram:startup-config", "y",
+                                       "show run | include hostname", "exit"])
+        self.assertIn("!   hostname edge-fw", out)
+        self.assertIn("Rollback Done", out)
         self.assertIn("hostname lab-fw", out)
-        with open(s.state, encoding="utf-8") as f:
-            db = json.load(f)
+        db = db_of(s)
         self.assertEqual(db["dns"]["dnsserver"], ["1.1.1.1", "9.9.9.9"])
         self.assertFalse(db["logsettings"]["enableremotelogging"])
         self.assertEqual([t["timeserver"] for t in db["ntp"]], ["0.pool.ntp.org"])
 
-    def test_acl_commit_confirm_and_rollback(self):
+    def test_acl_applies_at_once_and_revert_timer(self):
         s = Session()
         out = s.run("ios_pfsense.py", [
-            "en", "conf t",
+            "en", "configure terminal revert timer 5",
             "ip access-list extended WEB",
             "permit tcp any host 192.168.20.40 eq 443",
             "deny ip any any log",
             "exit", "int SERVERS", "ip access-group WEB in", "end",
-            "commit",
-            "commit confirmed 5", "",
-            "configure confirm",
+            "show archive config rollback timer",
+            "configure confirm", "show archive config rollback timer",
             "sh access-lists WEB", "exit"])
-        self.assertIn("commit confirmed <minutes>", out)
-        self.assertIn("[OK]", out)
-        self.assertIn("Commit confirmed.", out)
+        self.assertIn("Rollback Confirmed Change", out)
+        self.assertIn("Timer value: 4 min", out)
+        self.assertIn("No Rollback Confirmed Change pending", out)
         self.assertIn("10 permit tcp any host 192.168.20.40 eq 443", out)
         self.assertEqual(s.rules("opt1")[:3], [
             "[ext-acl WEB 10]", "[ext-acl WEB 20]", "[ext-acl WEB deny-all] implicit deny"])
 
-        out = s.run("ios_pfsense.py", ["en", "rollback", "", "exit"])
-        self.assertIn("Rolled back", out)
-        self.assertEqual(s.rules("opt1"), ["Allow SERVERS to any"])
+        out = s.run("ios_pfsense.py", [
+            "en", "configure terminal revert timer 5", "int SERVERS", "no ip access-group WEB in",
+            "end", "configure revert now", "exit"])
+        self.assertIn("Rollback Done", out)
+        self.assertEqual(s.rules("opt1")[:1], ["[ext-acl WEB 10]"])
 
     def test_abbreviations_help_and_errors(self):
         s = Session()
@@ -113,39 +122,57 @@ class IosTests(unittest.TestCase):
         self.assertIn("% Invalid input detected at '^' marker.", out)
         self.assertIn("LAN                    192.168.10.1", out)
 
-    def test_routes_commit_without_confirm(self):
+    def test_routes(self):
         s = Session()
         out = s.run("ios_pfsense.py", [
             "en", "conf t", "ip route 10.50.0.0 255.255.0.0 192.168.20.5", "end",
-            "write memory", "", "sh ip route static", "exit"])
-        self.assertIn("[OK]", out)
+            "sh ip route static", "exit"])
         self.assertIn("S    10.50.0.0/16 [1/0] via 192.168.20.5, SERVERS", out)
-        out = s.run("ios_pfsense.py", [
-            "en", "conf t", "no ip route 10.50.0.0 255.255.0.0", "end", "write memory", "",
-            "exit"])
-        self.assertIn("remove gateway GW_192_168_20_5", out)
-        with open(s.state, encoding="utf-8") as f:
-            names = [g["name"] for g in json.load(f)["gateways"]]
+        s.run("ios_pfsense.py", ["en", "conf t", "no ip route 10.50.0.0 255.255.0.0", "end",
+                                 "exit"])
+        names = [g["name"] for g in db_of(s)["gateways"]]
         self.assertNotIn("GW_192_168_20_5", names)
 
     def test_placement_not_supported_rolls_back(self):
         s = Session()
         out = s.run("ios_pfsense.py", [
             "en", "conf t", "access-list 101 permit tcp any any eq 443", "int LAN",
-            "ip access-group 101 in", "end", "commit confirmed 2", "", "exit"],
+            "ip access-group 101 in", "end", "exit"],
             "--mock-no-placement")
         self.assertIn("did not keep the managed rules in order", out)
         self.assertEqual(s.rules("lan"), ["Default allow LAN to any rule"])
 
-    def test_exit_with_unconfirmed_commit_rolls_back(self):
+    def test_exit_with_revert_timer_reverts(self):
         s = Session()
         out = s.run("ios_pfsense.py", [
-            "en", "conf t", "int LAN", "shutdown", "end", "commit confirmed 1", "",
+            "en", "configure terminal revert timer 1", "int LAN", "shutdown", "end",
             "exit", "n"])
-        self.assertIn("Rolled back", out)
-        with open(s.state, encoding="utf-8") as f:
-            lan = [i for i in json.load(f)["interfaces"] if i["id"] == "lan"][0]
+        self.assertIn("Rollback Done", out)
+        lan = [i for i in db_of(s)["interfaces"] if i["id"] == "lan"][0]
         self.assertTrue(lan["enable"])
+
+    def test_monitor_and_respond(self):
+        s = Session()
+        out = s.run("ios_pfsense.py", [
+            "en", "terminal length 0", "show logging | include SEC-6", "show ip inspect sessions",
+            "show access-lists", "clear ip access-list counters", "clear ip inspect session 0",
+            "show ip inspect sessions | include =>", "exit"])
+        self.assertIn("%SEC-6-IPACCESSLOGP: list Allow_HTTPS_to_web_server permitted tcp "
+                      "198.51.100.7(40000) -> 203.0.113.3(443), 1 packet", out)
+        self.assertIn("denied tcp 198.51.100.66(51515) -> 203.0.113.3(22)", out)
+        self.assertIn("(192.168.10.50(50123))=>(192.168.20.40(443))", out)
+        self.assertIn("matches)", out)
+        self.assertIn("% Cleared 1 session(s) between 192.168.10.50 and 192.168.20.40", out)
+        self.assertEqual(db_of(s)["states"], [])
+        self.assertEqual(set(db_of(s)["counters"].values()), {0})
+
+    def test_deny_entry_ends_open_connections(self):
+        s = Session()
+        out = s.run("ios_pfsense.py", [
+            "en", "conf t", "ip access-list extended SRV_IN", "deny ip host 192.168.10.50 any",
+            "permit ip any any", "exit", "int LAN", "ip access-group SRV_IN in", "end", "exit"])
+        self.assertIn("Ended 1 open connection(s) that the new deny entries match.", out)
+        self.assertEqual(db_of(s)["states"], [])
 
 
 class PanTests(unittest.TestCase):
@@ -162,12 +189,16 @@ class PanTests(unittest.TestCase):
             "set network virtual-router default routing-table ip static-route LAB "
             "destination 10.50.0.0/16 nexthop ip-address 192.168.20.5",
             "set rulebase security rules X application web-browsing",
-            "commit confirmed 5", "y",
-            "run request commit confirm",
-            "exit", "show running security-policy", "exit"])
+            "commit confirmed 5",
+            "commit",
+            "exit", "show running security-policy", "show jobs all", "exit"])
         self.assertIn("App-ID is not available", out)
+        self.assertIn("Invalid syntax.", out)          # PAN-OS has no 'commit confirmed'
+        self.assertIn("Commit job 1 is in progress", out)
+        self.assertIn("100%", out)
         self.assertIn("Configuration committed successfully", out)
         self.assertIn('"ALLOW-SSH; index: 1"', out)
+        self.assertRegex(out, r"\s1  Commit    FIN    OK")
         self.assertEqual(s.rules("lan")[:3], [
             "[pan ALLOW-SSH 1] to:SERVERS", "[pan ALLOW-WEB 1] to:SERVERS",
             "[pan-default interzone] interzone-default deny"])
@@ -176,11 +207,85 @@ class PanTests(unittest.TestCase):
         s = Session()
         out = s.run("panos_pfsense.py", [
             "configure", "edit rulebase security rules R1", "set action deny",
-            "show", "top", "commit confirmed 2", "revert config", "exit"])
+            "show", "top", "commit", "revert config", "exit"])
         self.assertIn("[edit rulebase security rules R1]", out)
         self.assertIn("action deny;", out)
         self.assertIn("'from' is not set", out)
+        self.assertIn("Commit failed", out)
         self.assertIn("Discarded 1", out)
+
+    def test_load_config_version(self):
+        s = Session()
+        out = s.run("panos_pfsense.py", [
+            "configure", "set deviceconfig system hostname edge-fw", "commit",
+            "set address WEB01 ip-netmask 192.168.20.40",
+            "set rulebase security rules W from LAN to SERVERS destination WEB01 "
+            "service service-https", "commit",
+            "load config version 1", "check pending-changes", "commit",
+            "exit", "show jobs all", "exit"])
+        self.assertIn("Config loaded from version 1", out)
+        self.assertIn("job 2: set address WEB01 ip-netmask 192.168.20.40", out)
+        self.assertIn("reverted (load config version 1)", out)
+        db = db_of(s)
+        self.assertEqual(db["hostname"]["hostname"], "edge-fw")
+        self.assertFalse([a for a in db["aliases"] if a["name"] == "WEB01"])
+        self.assertEqual(s.rules("lan"), ["Default allow LAN to any rule"])
+
+    def test_objects_nat_dns_dhcp_system(self):
+        s = Session()
+        out = s.run("panos_pfsense.py", [
+            "configure",
+            "set deviceconfig system ntp-servers secondary-ntp-server ntp-server-address 192.0.2.10",
+            "set shared log-settings syslog SIEM server s1 server 192.168.10.60",
+            "set address WEB01 ip-netmask 192.168.20.40",
+            "set address-group SRV static [ WEB01 ]",
+            "set service tcp_8443 protocol tcp port 8443",
+            "set service-group WEB_SVCS members [ service-https tcp_8443 ]",
+            "set rulebase nat rules OUT from LAN to WAN source 192.168.10.0/24 "
+            "source-translation dynamic-ip-and-port interface-address interface WAN",
+            "set rulebase nat rules WEB-IN from WAN to WAN destination 203.0.113.2 service "
+            "service-https destination-translation translated-address 192.168.20.40",
+            "set network dns-proxy DP static-entries web domain www.lab.test address "
+            "[ 192.168.20.40 ]",
+            "set network dhcp interface LAN server reserved 192.168.10.50 mac 02:00:00:00:10:50",
+            "set zone X", "commit", "exit",
+            "show running nat-policy", "show dns-proxy static-entries", "exit"])
+        self.assertIn("zones are pfSense interfaces already", out)
+        self.assertIn("Configuration committed successfully", out)
+        self.assertIn('"WEB-IN; index: 1"', out)
+        self.assertIn("outbound NAT mode is hybrid", out)
+        self.assertIn("www.lab.test", out)
+        db = db_of(s)
+        names = {a["name"] for a in db["aliases"]}
+        self.assertTrue({"WEB01", "SRV", "tcp_8443", "WEB_SVCS"} <= names)
+        self.assertEqual(db["logsettings"]["remoteserver"], "192.168.10.60")
+
+    def test_monitor_and_respond(self):
+        s = Session()
+        out = s.run("panos_pfsense.py", [
+            "set cli pager off",
+            "show log traffic action equal deny",
+            "show log traffic src in 198.51.100.0/24 dport equal 443",
+            "show log traffic bogus",
+            "show session all",
+            "clear session all filter source 192.168.10.50",
+            "show user ip-user-mapping all",
+            "exit"])
+        self.assertIn("198.51.100.66:51515", out)
+        self.assertIn("Allow HTTPS to web server", out)
+        self.assertIn("Invalid syntax. Fields:", out)
+        self.assertIn("192.168.10.50:50123", out)
+        self.assertIn("1 sessions cleared", out)
+        self.assertIn("pfSense has no User-ID", out)
+        self.assertEqual(db_of(s)["states"], [])
+
+    def test_deny_rule_ends_open_connections(self):
+        s = Session()
+        out = s.run("panos_pfsense.py", [
+            "configure", "set rulebase security rules BLOCK from LAN to SERVERS source "
+            "192.168.10.50 destination any action deny", "commit", "exit", "exit"])
+        self.assertIn("Ended 1 open connection(s)", out)
+        self.assertEqual(db_of(s)["states"], [])
 
 
 class TimerTest(unittest.TestCase):

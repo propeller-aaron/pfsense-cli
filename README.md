@@ -8,12 +8,16 @@ PAN-OS can manage a pfSense firewall with the commands they already know.
 | `ios_pfsense.py` | Cisco IOS / Packet Tracer: `enable`, `conf t`, `sh ip int br`, `?`, Tab, `do`, `\| include` |
 | `panos_pfsense.py` | PAN-OS: `configure`, `set` / `delete` / `edit` / `move`, `commit`, `run`, `[edit ...]` levels |
 
-Both use `pfsense_core.py` (pfSense REST API, staging, commit, rollback, audit log).
+Both use `pfsense_core.py` (pfSense REST API, change journal, undo, audit log).
+
+The aim is to behave like the real devices, so a Cisco or Palo Alto admin can work as they
+are used to. Commands that have no pfSense equivalent answer with the reason instead of
+"Invalid input".
 
 > **Status: early.** Tested against the built-in mock firewall
 > (`python -m unittest discover -s tests`) and end to end on a real **pfSense CE 2.9.2**
-> with REST API v2 (commit, confirm, rule placement, reorder, rollback). Not yet run
-> on pfSense Plus. The tools still check rule order after every commit.
+> with REST API v2, including a live attack-and-response drill (port scan, held
+> connection, block, session kill, revert). Not yet run on pfSense Plus or OPNsense.
 
 ## Requirements
 
@@ -45,31 +49,49 @@ python ios_pfsense.py --host 192.168.1.1 --insecure
 | `--insecure` | Skip the certificate check (pfSense's default certificate is self-signed) |
 | `--mock`, `--mock-state FILE` | Use the lab firewall, optionally saved to a file between runs |
 
-## How changes work (both scripts)
+## How changes work
 
-1. **Staged, not live.** Commands build up pending changes. Nothing touches pfSense until you commit.
-2. **See before you commit.** `show pending` (IOS) or `run show config diff` (PAN) lists your
-   commands *and* the exact pfSense changes they will make.
-3. **Commit.** Route and service changes commit directly. Anything touching **firewall rules
-   or interfaces** must use `commit confirmed <minutes>`: it rolls back by itself unless you
-   confirm in time (`configure confirm` in IOS, `run request commit confirm` in PAN).
-   Quitting with an unconfirmed commit offers to keep it or roll it back.
-4. **Undo.** `rollback` (IOS) or `request commit rollback` (PAN) undoes the last commit.
-5. **Records.** Each commit is journaled in `~/.pfsense-cli/journal-<firewall>.json` and
-   logged in `~/.pfsense-cli/audit.log`.
+Each script follows its vendor:
 
-If a commit fails partway, the part already applied is undone.
+**IOS: every configuration line takes effect when you press Enter**, as on a router. The
+IOS safety nets work as usual:
 
-**Limit of commit confirmed:** the rollback timer runs on your computer. If a change cuts
-the path between your computer and the firewall, the rollback cannot reach it either.
-Test risky changes on a lab firewall, and work from a path the change does not touch.
+| IOS | What it does |
+|---|---|
+| `configure terminal revert timer N` | Start a timer; when it runs out, every change made since is undone |
+| `configure confirm` | Keep the changes and stop the timer |
+| `configure revert now`, `configure revert timer N` | Undo now; reset the timer |
+| `show archive config rollback timer` | Time left and changes made since the timer started |
+| `write memory`, `copy running-config startup-config` | Mark the current configuration as startup-config |
+| `show startup-config` | Lists the changes made since the last `write memory` |
+| `configure replace nvram:startup-config [force]` | Undo every change made since the last `write memory` |
+| `show archive log config all` | Every change made with these tools |
+
+Ending the session while a revert timer runs asks whether to keep the changes (a router
+would revert when the timer ran out; this program cannot outlive the session).
+
+**PAN-OS: changes go into a candidate configuration and take effect on `commit`**, which runs
+as a numbered job with a progress line. `run show config diff` shows what will change,
+`revert config` discards the candidate, `show jobs all` lists the commit jobs, and
+`load config version <job>` followed by `commit` returns the firewall to how it was after
+that job.
+
+Both: each change is journaled in `~/.pfsense-cli/journal-<firewall>.json` and logged in
+`~/.pfsense-cli/audit.log`. If a change fails partway, the part already applied is undone.
+A new deny or block entry also ends the open connections it matches, as IOS (which
+filters every packet) and PAN-OS (session rematch) do; pfSense would otherwise keep those
+connections alive.
+
+**Limit:** the revert timer runs on your computer. If a change cuts the path between your
+computer and the firewall, the revert cannot reach it either. Test risky changes on a lab
+firewall, and work from a path the change does not touch.
 
 ## How the vendor ideas map onto pfSense
 
 pfSense filters traffic **as it enters an interface**, first match wins, and each interface
 has its own rule list. Both scripts put their rules **at the top** of that list and finish
 with a deny-all, matching vendor behaviour. Rules made in the pfSense GUI stay below and stop
-matching on that interface; the commit summary warns you when that happens.
+matching on that interface; you get a warning when that happens.
 
 Rules created by these tools are tagged in their description (`[ext-acl WEB 10]`,
 `[pan ALLOW-WEB 1]`) so the tools can read them back. Don't edit those tags in the GUI.
@@ -91,11 +113,8 @@ The two scripts won't manage the same interface.
 | `ip access-group NAME in` | Puts the ACL's rules at the top of that interface, then an implicit deny |
 | `permit\|deny ip\|tcp\|udp\|icmp SRC [port] DST [port] [log]` | One pass/block rule. `any`, `host`, `A.B.C.D wildcard`, `object-group ALIAS`; `eq`/`gt`/`lt`/`range` |
 | `remark TEXT` | Description of the next entry |
-| `commit`, `write memory`, `copy run start` | Commit |
-| `commit confirmed N` + `configure confirm` | Commit with automatic rollback |
-| `rollback`, `show commits`, `show pending`, `clear pending` | Undo, history, staged changes, discard |
 
-System settings (staged like everything else, undone by `rollback`):
+System settings:
 
 | IOS | pfSense |
 |---|---|
@@ -117,11 +136,9 @@ Exec commands and views (read-only, or local to this computer):
 | `show arp`, `show ip arp` | The firewall's ARP table |
 | `show hosts` | Domain, DNS servers and DNS Resolver host overrides |
 | `show ntp associations`, `show ntp status` | Live NTP peers and sync state from the firewall |
-| `show logging` | Remote syslog settings and the last 100 system log lines |
+| `show logging` | Remote syslog settings, the last 100 system log lines, then firewall log entries as `%SEC-6-IPACCESSLOGP` |
 | `show archive` | pfSense configuration history (every change, from any source) |
-| `show archive log config all`, `show archive config rollback timer` | Commits made with this CLI; a pending `commit confirmed` |
 | `show protocols`, `show clock [detail]`, `show users`, `where`, `systat`, `show tech-support` | As on IOS |
-| `configure revert now` | Roll back a pending `commit confirmed` at once |
 | `copy running-config file:PATH`, `write terminal` | Save or print the IOS-style configuration |
 | `reload` | Reboot the firewall (asks first) |
 | `terminal length N\|0`, `terminal width N`, `terminal history size N`, `show terminal` | Paging (`--More--`) and history for this session |
@@ -134,8 +151,8 @@ Not supported (rejected with a reason): `ip access-group ... out` (use `in` on t
 interface), `description` (pfSense interfaces have no description field), non-contiguous
 wildcards, NAT, DHCP, VPN. Commands from the IOS Configuration Fundamentals reference that
 have no pfSense equivalent (`boot`, `config-register`, `banner`, `service`, `dir`, `erase`,
-`write erase`, `configure replace`, `clock set`, `debug` and similar) answer with the reason
-instead of "Invalid input".
+`write erase`, `clock set`, `debug` and similar) answer with the reason instead of
+"Invalid input".
 
 ### PAN-OS (`panos_pfsense.py`)
 
@@ -151,14 +168,55 @@ instead of "Invalid input".
 | interzone-default deny | A block rule after the managed rules on every zone with rules |
 | `set network virtual-router default routing-table ip static-route R destination X nexthop ip-address Y` | Static route (named by its description) |
 | `set network interface ethernet IF layer3 ip X/N`, `link-state down` | Interface address, enable |
-| `commit [description ..]`, `commit confirmed N`, `run request commit confirm` | Commit, commit with automatic rollback |
+| `commit [description ..]`, `revert config`, `load config version N`, `check pending-changes` | Commit the candidate, discard it, return to an earlier job, list what is uncommitted |
+| `set address N ip-netmask\|ip-range\|fqdn V`, `set address-group N static [ .. ]`, `set service-group N members [ .. ]` | pfSense aliases (address groups nest aliases) |
+| `set rulebase nat rules N from Z to Z source .. destination .. service .. source-translation dynamic-ip-and-port interface-address interface IF` | Outbound NAT mapping (outbound NAT mode becomes hybrid) |
+| `... source-translation static-ip translated-address IP`, `... destination-translation translated-address IP [translated-port P]` | 1:1-style outbound mapping; port forward |
+| `set deviceconfig system hostname\|domain\|timezone X`, `dns-setting servers primary\|secondary IP`, `ntp-servers primary-ntp-server\|secondary-ntp-server ntp-server-address X` | System > General, NTP |
+| `set shared log-settings syslog P server S server ADDR` | Remote syslog |
+| `set network dns-proxy P static-entries E domain FQDN address [ IP ]` | DNS Resolver host override |
+| `set network dhcp interface IF server ip-pool\|mode\|option ...\|reserved IP mac MAC` | DHCP server range, options and static mappings |
+| `save config to FILE`, `load config from FILE` | Set-format file on this computer |
 | `show interface all`, `show routing route`, `show running security-policy`, `show config running\|candidate\|diff`, `show jobs all` | Status and config views |
 | `set cli config-output-format set` | `show` in set-command format |
+| `show system info\|resources\|environmentals\|disk-space\|services\|software status` | Version, uptime, CPU, memory, temperature, disk, services |
+| `show arp all`, `show mac all`, `show neighbor interface all`, `show ntp` | ARP, IPv6 neighbours, NTP peers |
+| `show running nat-policy`, `show dns-proxy static-entries`, `show dhcp server lease\|settings` | NAT, DNS and DHCP state |
+| `show high-availability state`, `show vpn ike-sa\|ipsec-sa\|flow`, `show routing summary`, `show counter global` | CARP, IPsec, routes, pf counters |
+| `ping [count N] [source X] host H`, `traceroute [source X] host H` | From the firewall |
+| `test security-policy-match from Z to Z source IP destination IP protocol N destination-port P`, `test routing fib-lookup virtual-router default ip IP` | Which rule or route matches |
+| `request restart system`, `request shutdown system`, `request tech-support dump` | Reboot, halt (ask first), system summary |
+| `set cli pager on\|off`, `set cli terminal height\|width N` | Paging |
 
 Setting a single value on a list (`source 10.1.1.1`) adds it; `[ a b ]` replaces the list.
 
+For destination NAT, write the security rule for the translated (internal) address:
+pfSense filters after the port forward. NAT rules can be moved only to `top` or `bottom`.
+
 Not supported: App-ID (`application` must be `any`; `application-default` matches any
-port), `from any`, NAT, decryption, user-ID, profiles.
+port), `from any`, decryption, User-ID, security profiles, Panorama, GlobalProtect,
+`commit confirmed` (a Junos command, not PAN-OS). Commands from the PAN-OS CLI reference
+with no pfSense equivalent answer with the reason.
+
+## Monitoring and incident response
+
+Both scripts read pfSense's filter log, state table and pf rule counters, and respond with
+the vendor's own commands. Rules need logging for their matches to appear in the log (`log`
+on an IOS entry; PAN-OS rules log by default). pfSense's own default deny always logs.
+
+| Task | IOS | PAN-OS |
+|---|---|---|
+| Watch the log live | `terminal monitor` / `terminal no monitor` | (re-run `show log traffic`) |
+| Read the log | `show logging \| include 203.0.113.9` | `show log traffic src in 203.0.113.9`, `dst in`, `sport equal`, `dport equal`, `action equal deny`, `rule equal NAME` |
+| Rule hit counts | `show ip access-lists` (`(N matches)`), `clear ip access-list counters` | `show counter global` |
+| Open connections | `show ip inspect sessions [detail]` | `show session all`, `show session id N`, `show session info` |
+| Kill connections | `clear ip inspect session N` | `clear session id N`, `clear session all filter source IP [destination IP]`, `clear session all` |
+| Block an attacker | `ip access-list extended OUTSIDE_IN` then `5 deny ip host 203.0.113.9 any log` (applies at once and ends its open connections) | `set address ATTACKER ip-netmask 203.0.113.9`, a deny rule, `move ... top`, `commit` (ends its open connections) |
+| Check a rule | `show ip access-lists NAME` | `test security-policy-match ...` |
+| Undo | `configure revert now`, `configure replace nvram:startup-config` | `load config version N`, `commit` |
+
+Keep the scoring engine and your own management path out of any deny entry, and keep ICMP
+working if the rules of your event require it.
 
 ## Tests
 

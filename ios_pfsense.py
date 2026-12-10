@@ -5,9 +5,10 @@ ios_pfsense.py - a Packet Tracer-style Cisco IOS command line for pfSense.
     python ios_pfsense.py --host 192.168.10.1 --insecure
     python ios_pfsense.py --mock            (built-in lab firewall, no network)
 
-Changes are staged and only reach pfSense on `commit` (or `write memory`).
-Firewall-rule and interface changes need `commit confirmed <minutes>` and roll
-back by themselves unless you type `confirm` in time. See README.md.
+As on a Cisco router, each configuration line takes effect when you enter it.
+Use `configure terminal revert timer <minutes>` and `configure confirm` as the
+safety net, and `write memory` / `configure replace nvram:startup-config` to
+save and return to a known configuration. See README.md.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ import json
 import os
 import re
 import sys
+import threading
 
 import pfsense_core as core
 from pfsense_core import (CliError, arg, ask, custom, kw, parse_ip, prefix_to_mask,
@@ -578,6 +580,9 @@ class IosShell(core.ShellBase):
         self.cur_acl = None
         self.base = ios_model(self.live)
         self.cand = copy.deepcopy(self.base)
+        self.revert_mark = None
+        self.revert_timer_obj = None
+        self.revert_deadline = None
         self._load_prefs()
         self.trees = {
             "exec": self._exec_tree(),
@@ -650,6 +655,52 @@ class IosShell(core.ShellBase):
         elif self.mode == "config-acl":
             ctx = f"ip access-list {self.cand['acl_type'][self.cur_acl]} {self.cur_acl} / "
         self.op_lines.append(ctx + line)
+        self._apply_now()
+
+    def _model(self):
+        """The live firewall as IOS sees it, plus access lists that exist only in this
+        session because no interface uses them yet (pfSense keeps rules only on interfaces)."""
+        m = ios_model(self.live)
+        for n, ents in (self.base or {}).get("acls", {}).items():
+            if n not in m["acls"]:
+                m["acls"][n] = copy.deepcopy(ents)
+                m["acl_type"][n] = self.base["acl_type"][n]
+        return m
+
+    def _apply_now(self):
+        """IOS applies each configuration line as soon as it is entered."""
+        try:
+            cand = replay(self._model(), self.ops)
+        except CliError:
+            self.ops, self.op_lines = [], []
+            self.cand = copy.deepcopy(self.base)
+            raise
+        actions = core.plan(self.live, plan_candidate(cand), self.ns_re)
+        if actions:
+            old = ios_model(self.live)["bindings"]
+            for iid, name in cand["bindings"].items():
+                if old.get(iid) != name:
+                    gui = [r for r in self.live["rules"] if iid in r["interface"] and not tag_of(r)
+                           and not r.get("floating")]
+                    if gui:
+                        self.p(f"%Warning: {len(gui)} pfSense GUI rule(s) on "
+                               f"{cand['interfaces'][iid]['name']} sit below the implicit deny of "
+                               f"{name} and stop matching.")
+            with self.working(f"Applying to {self.host}"):
+                ok = self.committer.commit(actions, list(self.op_lines))
+            if not ok:
+                self.ops, self.op_lines = [], []
+                self.cand = copy.deepcopy(self.base)
+                return
+            self.refresh()
+        base = ios_model(self.live)
+        for n, ents in cand["acls"].items():
+            if n not in base["acls"]:
+                base["acls"][n] = copy.deepcopy(ents)
+                base["acl_type"][n] = cand["acl_type"][n]
+        self.base = base
+        self.cand = copy.deepcopy(base)
+        self.ops, self.op_lines = [], []
 
     def _line(self, kws, vals):
         return " ".join(kws + [str(v) for v in vals])
@@ -664,6 +715,9 @@ class IosShell(core.ShellBase):
                None,
                kw("access-lists", "List IP access lists", self.show_acls,
                   arg("word", "ACL name or number", self.show_acls)),
+               kw("inspect", "CBAC (Context Based Access Control) information", None,
+                  kw("sessions", "Inspection sessions (pfSense states)", self.show_inspect_sessions,
+                     kw("detail", "Detailed information", self.show_inspect_sessions))),
                kw("interface", "IP interface status and configuration", self.show_ip_int_brief,
                   kw("brief", "Brief summary of IP status and configuration",
                      self.show_ip_int_brief)),
@@ -701,10 +755,7 @@ class IosShell(core.ShellBase):
         if priv:
             s.add(
                 kw("running-config", "Current operating configuration", self.show_run),
-                kw("startup-config", "Contents of startup configuration", self.show_run),
-                kw("pending", "Staged changes that are not committed yet", self.show_pending),
-                kw("commits", "Commit history for this firewall (with rollback state)",
-                   self.show_commits),
+                kw("startup-config", "Contents of startup configuration", self.show_startup),
                 kw("logging", "Show the contents of logging buffers", self.show_logging),
                 kw("archive", "Archive of the running configuration information",
                    self.show_archive,
@@ -742,7 +793,9 @@ class IosShell(core.ShellBase):
                kw("history", "Enable and control the command history function", self.term_hist,
                   kw("size", "Set history buffer size", None,
                      arg("num:0-256", "Size of history buffer", self.term_hist))),
+               kw("monitor", "Copy debug output to the current terminal line", self.term_monitor),
                kw("no", "Negate a command or set its defaults", None,
+                  kw("monitor", "Stop copying log output to this line", self.term_no_monitor),
                   kw("length", "Turn off paging", self.term_length_cmd),
                   kw("history", "Disable the command history", self.term_nohist))),
             kw("help", "Description of the interactive help system", self.help_cmd),
@@ -762,18 +815,20 @@ class IosShell(core.ShellBase):
     def _priv_tree(self):
         return core.Node("", "").add(
             kw("configure", "Enter configuration mode", self.configure,
-               kw("terminal", "Configure from the terminal", self.configure),
-               kw("confirm", "Keep the last 'commit confirmed'", self.confirm_cmd),
-               kw("revert", "Roll back the pending 'commit confirmed' now", None,
-                  kw("now", "Revert now", self.revert_now)),
-               kw("replace", "Replace the running-config with a new config file",
-                  None, arg("line", "", self.not_here(
-                      "a whole-config replace would bypass the confirm safety net; "
-                      "restore backups in Diagnostics > Backup & Restore.")))),
-            kw("commit", "Apply staged changes to pfSense", self.commit_cmd,
-               kw("confirmed", "Roll back automatically unless confirmed",
-                  None, arg("num:1-60", "Minutes to wait for 'confirm'", self.commit_cmd))),
-            kw("rollback", "Undo the last commit on this firewall", self.rollback_cmd),
+               kw("terminal", "Configure from the terminal", self.configure,
+                  kw("revert", "Parameters for reverting the configuration", None,
+                     kw("timer", "Set the timer for reverting the configuration", None,
+                        arg("num:1-120", "Revert timer in minutes", self.configure)))),
+               kw("confirm", "Confirm replacement of running-config", self.confirm_cmd),
+               kw("revert", "Parameters for reverting the configuration", None,
+                  kw("now", "Cancel the timed rollback and trigger the rollback immediately",
+                     self.revert_now),
+                  kw("timer", "Reset the rollback timer", None,
+                     arg("num:1-120", "Revert timer in minutes", self.revert_timer))),
+               kw("replace", "Replace the running-config with a new config file", None,
+                  kw("nvram:startup-config", "Startup configuration (last 'write memory')",
+                     self.config_replace,
+                     kw("force", "Replace without asking", self.config_replace)))),
             kw("write", "Write running configuration to memory", self.write_mem,
                kw("memory", "Write to NV memory", self.write_mem),
                kw("terminal", "Write to terminal", self.show_run),
@@ -787,7 +842,13 @@ class IosShell(core.ShellBase):
                   kw("running-config", "Update (merge with) current system configuration",
                      lambda v, k: self.p("% pfSense has one configuration; nothing to copy.")))),
             kw("clear", "Reset functions", None,
-               kw("pending", "Discard all staged changes", self.clear_pending)),
+               kw("ip", "IP", None,
+                  kw("access-list", "Clear access list statistical information", None,
+                     kw("counters", "Clear access list counters", self.clear_acl_counters,
+                        arg("word", "Access list name or number", self.clear_acl_counters))),
+                  kw("inspect", "CBAC (Context Based Access Control)", None,
+                     kw("session", "Clear an inspection session (pfSense state)", None,
+                        arg("num:0-99999999", "Session number", self.clear_inspect_session))))),
             kw("reload", "Halt and perform a cold restart", self.reload),
             kw("dir", "List files on a filesystem", self.not_here("pfSense has no IOS file systems; use 'copy running-config file:<path>'."), arg("line", "", self.not_here("pfSense has no IOS file systems; use 'copy running-config file:<path>'.")), hidden=True),
             kw("more", "Display the contents of a file", self.not_here("there is no flash: here; use 'show running-config'."), arg("line", "", self.not_here("there is no flash: here; use 'show running-config'.")), hidden=True),
@@ -1055,8 +1116,26 @@ class IosShell(core.ShellBase):
     def logout(self, v, k):
         self.running = False
 
+    def on_exit(self):
+        if self.revert_mark is not None:
+            # The router would roll back when the timer ran out; this program ends with the session.
+            self.p("Rollback Confirmed Change: the revert timer is still running and this session "
+                   "is ending.")
+            if self.ask("Keep the changes (configure confirm)? [no]: ", default="n"):
+                self.confirm_cmd([], [])
+            else:
+                self.revert_now([], [])
+            self.flush()
+        super().on_exit()
+
     def configure(self, v, k):
-        print("Enter configuration commands, one per line.  End with CNTL/Z.")
+        if "revert" in k:
+            self.p("Rollback Confirmed Change: Backing up current running config")
+            self._arm_revert(int(v[0]))
+        self.refresh()
+        self.base = self._model()
+        self.cand = copy.deepcopy(self.base)
+        self.p("Enter configuration commands, one per line.  End with CNTL/Z.")
         self.mode = "config"
 
     def exit_cfg(self, v, k):
@@ -1064,12 +1143,6 @@ class IosShell(core.ShellBase):
             self.end()
         else:
             self.mode, self.cur_if, self.cur_acl = "config", None, None
-
-    def clear_pending(self, v, k):
-        n = len(self.ops)
-        self.ops, self.op_lines = [], []
-        self.cand = copy.deepcopy(self.base)
-        self.p(f"% Discarded {n} staged change(s).")
 
     # -- show ---------------------------------------------------------------
     def show_version(self, v, k):
@@ -1164,6 +1237,15 @@ class IosShell(core.ShellBase):
         self.refresh()
         m = ios_model(self.live)
         want = v[0] if v else None
+        try:
+            counts = core.rule_counters(self.backend)
+        except core.ApiError:
+            counts = {}
+        trackers = {}
+        for r in self.live["rules"]:
+            mt = TAG_RE.match(r.get("descr") or "")
+            if mt and r.get("tracker"):
+                trackers.setdefault((mt.group(2), mt.group(3)), []).append(str(r["tracker"]))
         for name in sorted(m["acls"], key=lambda n: (not n.isdigit(), n.zfill(10))):
             if want and name.lower() != want.lower():
                 continue
@@ -1173,7 +1255,9 @@ class IosShell(core.ShellBase):
                 ent = m["acls"][name][seq]
                 if ent["remark"]:
                     self.p(f"    remark {ent['remark']}")
-                self.p(f"    {seq} {fmt_entry(ent['action'], ent['entry'], typ == 'standard')}")
+                n = sum(counts.get(t, 0) for t in trackers.get((name, str(seq)), []))
+                self.p(f"    {seq} {fmt_entry(ent['action'], ent['entry'], typ == 'standard')}"
+                       + (f" ({n} match{'es' if n != 1 else ''})" if n else ""))
             on = [m["interfaces"][i]["name"] for i, n in m["bindings"].items() if n == name]
             self.p(f"    (applied in on {', '.join(on)}; implicit deny at the end)")
         if want:
@@ -1186,7 +1270,9 @@ class IosShell(core.ShellBase):
                 continue
             self.p(f"pfSense GUI rules on {it['name']} (not managed here; first match wins)")
             for r in gui:
-                self.p("    " + self._fmt_gui_rule(r, names))
+                n = counts.get(str(r.get("tracker")), 0)
+                self.p("    " + self._fmt_gui_rule(r, names)
+                       + (f" ({n} match{'es' if n != 1 else ''})" if n else ""))
 
     def _fmt_gui_rule(self, r, names):
         def a(x):
@@ -1309,29 +1395,6 @@ class IosShell(core.ShellBase):
         self.p(f"Current configuration : {len(text)} bytes")
         self.p(text)
 
-    def show_pending(self, v, k):
-        if not self.ops:
-            self.p("% No staged changes.")
-            return
-        self.p("Staged commands:")
-        for l in self.op_lines:
-            self.p("  " + l)
-        self.refresh()
-        try:
-            cand = replay(ios_model(self.live), self.ops)
-        except CliError as e:
-            self.p(f"% These no longer apply to the firewall as it is now: {e.msg}")
-            return
-        acts = core.plan(self.live, plan_candidate(cand), self.ns_re)
-        self.p("")
-        self.p("pfSense changes on commit:")
-        for a in acts:
-            d = core.describe_action(a, self.live)
-            if d:
-                self.p("  " + d)
-        if not acts:
-            self.p("  (none: the firewall already matches)")
-
     def show_commits(self, v, k):
         entries = self.committer.journal()
         if not entries:
@@ -1344,97 +1407,101 @@ class IosShell(core.ShellBase):
                    f"{e['state']:<16}{cmds}")
 
     # -- commit / rollback -------------------------------------------------
-    def commit_cmd(self, v, k):
-        self.commit(int(v[0]) if v else None)
-
     def write_mem(self, v, k):
         self.p("Building configuration...")
-        self.commit(None)
+        self.prefs.setdefault("startup", {})[self.backend.label] = self.committer.last_id()
+        self._save_prefs()
+        self.p("[OK]")
 
-    def commit(self, minutes):
-        if not self.ops:
-            self.p("% No staged changes to commit.")
-            return
-        if self.committer.pending_id:
-            self.p("% A commit is waiting for confirmation. Type 'configure confirm' or 'rollback' first.")
-            return
-        self.refresh()
-        try:
-            cand = replay(ios_model(self.live), self.ops)
-        except CliError as e:
-            self.p(f"% The firewall changed since these were staged: {e.msg}")
-            self.p("% Use 'show pending' and 'clear pending', then stage them again.")
-            return
-        live_acls = ios_model(self.live)["acls"]
-        unbound = [n for n, ents in cand["acls"].items()
-                   if ents and n not in cand["bindings"].values() and n not in live_acls]
-        dropped = [n for n in cand["acls"]
-                   if n in live_acls and n not in cand["bindings"].values()]
-        if unbound:
-            self.p(f"% Access list {', '.join(unbound)} is not applied to any interface. pfSense "
-                   f"rules belong to an interface, so apply it with 'ip access-group <name> in' "
-                   f"under an interface, or remove it.")
-            return
-        actions = core.plan(self.live, plan_candidate(cand), self.ns_re)
-        if not actions:
-            self.p("% Nothing to change: the firewall already matches.")
-            self.ops, self.op_lines = [], []
-            self.base = ios_model(self.live)
-            self.cand = copy.deepcopy(self.base)
-            return
-        if core.is_risky(actions) and not minutes:
-            self.p("% These changes touch firewall rules or interfaces and could cut off access.")
-            self.p("% Use 'commit confirmed <minutes>': they roll back unless you type 'configure confirm'.")
-            return
-        self.p(f"Changes to apply on {self.host}:")
-        for a in actions:
-            d = core.describe_action(a, self.live)
-            if d:
-                self.p("  " + d)
-        for n in dropped:
-            self.p(f"  ! Access list {n} is no longer applied anywhere, so it is removed from "
-                   f"pfSense (pfSense keeps rules only on interfaces).")
-        old = ios_model(self.live)["bindings"]
-        for iid, name in cand["bindings"].items():
-            if old.get(iid) != name:
-                gui = [r for r in self.live["rules"] if iid in r["interface"] and not tag_of(r)
-                       and not r.get("floating")]
-                if gui:
-                    self.p(f"  ! {len(gui)} pfSense GUI rule(s) on {cand['interfaces'][iid]['name']} "
-                           f"will sit below the implicit deny of {name} and stop matching.")
-        if not self.ask("Proceed with commit? [confirm]"):
-            self.p("% Commit cancelled. Changes are still staged.")
-            return
-        if self.committer.commit(actions, self.op_lines, confirm_minutes=minutes):
-            self.ops, self.op_lines = [], []
-            self.refresh()
-            self.base = ios_model(self.live)
-            self.cand = copy.deepcopy(self.base)
-            self.p("[OK]")
-            if minutes:
-                self.p(f"% Type 'configure confirm' within {minutes} minute(s) to keep these changes, "
-                       f"or they will be rolled back.")
+    def _startup_mark(self):
+        return self.prefs.get("startup", {}).get(self.backend.label)
 
-    def confirm_cmd(self, v, k):
-        if self.committer.confirm():
-            self.p("% Commit confirmed.")
-        else:
-            self.p("% No commit is waiting for confirmation.")
+    def show_startup(self, v, k):
+        mark = self._startup_mark()
+        if mark is None:
+            self.p("startup-config is not present")
+            return
+        later = self._since(mark)
+        if later:
+            self.p(f"! {len(later)} change(s) were made after the last 'write memory'; "
+                   f"'configure replace nvram:startup-config' undoes them:")
+            for e in later:
+                for c in e["commands"]:
+                    self.p(f"!   {c}")
+        self.show_run(v, k)
 
-    def rollback_cmd(self, v, k):
-        e = self.committer.last_entry()
-        if not e:
-            self.p("% Nothing to roll back.")
-            return
-        self.p(f"Last commit {e['id']} by {e['user']} at {e['time']}:")
-        for c in e["commands"]:
-            self.p("  " + c)
-        if not self.ask("Undo it? [confirm]"):
-            return
-        self.committer.rollback(e["id"])
+    def _since(self, mark):
+        ids = [e["id"] for e in self.committer.journal()]
+        start = ids.index(mark) + 1 if mark in ids else 0
+        return [e for e in self.committer.journal()[start:]
+                if e["state"] in ("committed", "unconfirmed")]
+
+    def _revert_to(self, mark, reason):
+        n, ok = self.committer.rollback_since(mark, reason=reason)
         self.refresh()
         self.base = ios_model(self.live)
-        self.cand = replay(self.base, self.ops) if self.ops else copy.deepcopy(self.base)
+        self.cand = copy.deepcopy(self.base)
+        return n, ok
+
+    def config_replace(self, v, k):
+        mark = self._startup_mark()
+        if mark is None:
+            self.p("%Error opening nvram:startup-config (No such file or directory)")
+            return
+        if "force" not in k:
+            if not self.ask("This will apply all necessary additions and deletions to replace the "
+                            "current running configuration with the contents of the startup "
+                            "configuration. Enter Y if you are sure you want to proceed. ? [no]: ",
+                            default="n"):
+                return
+        with self.working("Replacing running-config"):
+            n, ok = self._revert_to(mark, "configure replace")
+        self.p("Total number of passes: 1")
+        self.p("Rollback Done" if ok else "%Rollback incomplete: check the firewall")
+
+    def _arm_revert(self, minutes):
+        if self.revert_mark is None:
+            self.revert_mark = self.committer.last_id()
+        if self.revert_timer_obj:
+            self.revert_timer_obj.cancel()
+        self.revert_deadline = dt.datetime.now() + dt.timedelta(minutes=minutes)
+        t = threading.Timer(minutes * 60, self._revert_expired)
+        t.daemon = True
+        t.start()
+        self.revert_timer_obj = t
+
+    def _revert_expired(self):
+        if self.revert_mark is None:
+            return
+        mark, self.revert_mark, self.revert_timer_obj = self.revert_mark, None, None
+        self._async_out("\nRollback Confirmed Change: Rolling to the archived configuration")
+        self._revert_to(mark, "revert timer expired")
+        self._async_out("Rollback Done")
+
+    def confirm_cmd(self, v, k):
+        if self.revert_mark is None:
+            self.p("% No Rollback Confirmed Change pending")
+            return
+        if self.revert_timer_obj:
+            self.revert_timer_obj.cancel()
+        self.revert_mark = self.revert_timer_obj = None
+
+    def revert_timer(self, v, k):
+        if self.revert_mark is None:
+            self.p("% No Rollback Confirmed Change pending")
+            return
+        self._arm_revert(int(v[0]))
+
+    def revert_now(self, v, k):
+        if self.revert_mark is None:
+            self.p("% No Rollback Confirmed Change pending")
+            return
+        if self.revert_timer_obj:
+            self.revert_timer_obj.cancel()
+        mark, self.revert_mark, self.revert_timer_obj = self.revert_mark, None, None
+        with self.working("Rolling back"):
+            self._revert_to(mark, "configure revert now")
+        self.p("Rollback Done")
 
     # -- global config ------------------------------------------------------
     def interface(self, v, k):
@@ -1553,7 +1620,7 @@ class IosShell(core.ShellBase):
 
     def if_unbind(self, v, k):
         name = self._acl_name(v[0])
-        self.p(f"% The pfSense rules for {name} on this interface will be removed on commit.")
+        self.p(f"% The pfSense rules for {name} on this interface are removed.")
         self.stage({"kind": "unbind", "iface": self.cur_if, "name": name},
                    f"no ip access-group {name} in")
 
@@ -1622,7 +1689,7 @@ class IosShell(core.ShellBase):
         self.p("2. Partial help is provided when an abbreviated argument is entered")
         self.p("   and you want to know what arguments match the input")
         self.p("   (e.g. 'show pr?'.)")
-        self.p("Tab completes a keyword. Changes are staged until 'commit' or 'write memory'.")
+        self.p("Tab completes a keyword. Configuration lines take effect when entered.")
 
     def show_aliases(self, v, k):
         self.p("Exec mode aliases:")
@@ -1742,7 +1809,7 @@ class IosShell(core.ShellBase):
                    "no clock timezone" if "no" in k else "clock timezone " + " ".join(v))
 
     def cfg_archive(self, v, k):
-        self.p("% Every commit is archived already: see 'show archive log config all' and "
+        self.p("% Every change is archived already: see 'show archive log config all' and "
                "'show archive' (pfSense configuration history).")
 
     def clock_set(self, v, k):
@@ -1806,26 +1873,15 @@ class IosShell(core.ShellBase):
             self.p(f"  {hop:>2} {addr.group() + ' ' if addr else ''}{' '.join(times + stars)}")
 
     def reload(self, v, k):
-        if self.ops:
-            self.p(f"% {len(self.ops)} staged change(s) are not committed and will be lost.")
-        if self.committer.pending_id:
-            raise CliError("% A commit is waiting for confirmation. 'configure confirm' or "
-                           "'rollback' first.")
+        if self.revert_mark is not None:
+            raise CliError("% A Rollback Confirmed Change is pending: 'configure confirm' or "
+                           "'configure revert now' first.")
         if not self.ask(f"Proceed with reload of {self.host}? [confirm]", default="n"):
             return
         self.backend.post("diagnostics/reboot", {})
         core.audit(self.tool, self.backend.label, "reload")
         self.p(f"% {self.host} is rebooting. This session ends now.")
         self.running = False
-
-    def revert_now(self, v, k):
-        if not self.committer.pending_id:
-            self.p("% No commit is waiting for confirmation.")
-            return
-        self.committer.rollback(self.committer.pending_id, reason="configure revert now")
-        self.refresh()
-        self.base = ios_model(self.live)
-        self.cand = replay(self.base, self.ops) if self.ops else copy.deepcopy(self.base)
 
     def copy_run_file(self, v, k):
         path = v[0]
@@ -1989,6 +2045,106 @@ class IosShell(core.ShellBase):
         self.p("Log Buffer:")
         for e in self.backend.get("status/logs/system", {"limit": 100}) or []:
             self.p(e.get("text", ""))
+        names = self._acl_names()
+        for x in core.firewall_log(self.backend, 1000):
+            self.p(self._acl_log_line(x, names))
+
+    def _acl_names(self):
+        names = {}
+        labels = {}
+        try:
+            core.rule_counters(self.backend, labels)
+        except core.ApiError:
+            pass
+        for t, d in labels.items():
+            d = re.sub(r"[^A-Za-z0-9_.-]+", "_", d).strip("_")
+            if d.startswith("Default_deny_rule"):
+                d = "implicit-deny"
+            names[t] = d[:32] or f"rule-{t}"
+        for r in self.live["rules"]:
+            t = r.get("tracker")
+            if not t:
+                continue
+            mt = TAG_RE.match(r.get("descr") or "")
+            if mt:
+                names[str(t)] = mt.group(2)
+            else:
+                d = re.sub(r"[^A-Za-z0-9_.-]+", "_", r.get("descr") or "").strip("_")
+                names[str(t)] = (d or f"rule-{t}")[:32]
+        return names
+
+    @staticmethod
+    def _acl_log_line(x, names):
+        """A pfSense filter log entry written the way IOS logs an ACL match."""
+        act = "permitted" if x["action"] == "pass" else "denied"
+        lst = names.get(x["tracker"], f"rule-{x['tracker']}")
+        if x["sport"]:
+            return (f"{x['time']}: %SEC-6-IPACCESSLOGP: list {lst} {act} {x['proto']} "
+                    f"{x['src']}({x['sport']}) -> {x['dst']}({x['dport']}), 1 packet")
+        return (f"{x['time']}: %SEC-6-IPACCESSLOGP: list {lst} {act} {x['proto']} "
+                f"{x['src']} -> {x['dst']}, 1 packet")
+
+    def term_monitor(self, v, k):
+        if getattr(self, "_mon", None):
+            return
+        stop = threading.Event()
+        names = self._acl_names()
+        seen = {e.get("text") for e in self.backend.get("status/logs/firewall", {"limit": 200}) or []}
+        seen |= {e.get("text") for e in self.backend.get("status/logs/system", {"limit": 100}) or []}
+
+        def run():
+            while not stop.wait(3):
+                try:
+                    out = []
+                    for e in self.backend.get("status/logs/system", {"limit": 50}) or []:
+                        if e.get("text") not in seen:
+                            seen.add(e.get("text"))
+                            out.append(e.get("text"))
+                    for e in self.backend.get("status/logs/firewall", {"limit": 200}) or []:
+                        t = e.get("text")
+                        if t not in seen:
+                            seen.add(t)
+                            x = core.parse_filterlog(t)
+                            if x:
+                                out.append(self._acl_log_line(x, names))
+                    for line in out:
+                        self._async_out(line)
+                except Exception:  # keep monitoring through a lost connection
+                    pass
+        self._mon = stop
+        threading.Thread(target=run, daemon=True).start()
+
+    def term_no_monitor(self, v, k):
+        if getattr(self, "_mon", None):
+            self._mon.set()
+            self._mon = None
+
+    def clear_acl_counters(self, v, k):
+        if v:
+            self.p("% pfSense clears the counters of every access list at once.")
+        core.clear_rule_counters(self.backend)
+
+    def show_inspect_sessions(self, v, k):
+        rows = self.backend.get("firewall/states", {"limit": 500}) or []
+        self.p("Established Sessions")
+        for st in rows:
+            src = (st.get("source") or "").replace(":", "(", 1) + ")" if ":" in (st.get("source") or "") else st.get("source")
+            dst = (st.get("destination") or "").replace(":", "(", 1) + ")" if ":" in (st.get("destination") or "") else st.get("destination")
+            self.p(f" Session {st.get('id', 0)} ({src})=>({dst}) {st.get('protocol', '')} "
+                   f"{st.get('state', '')}")
+            if "detail" in k:
+                self.p(f"  Created {st.get('age', '')} ago, bytes {st.get('bytes_total', '')}, "
+                       f"interface {st.get('interface', '')} {st.get('direction', '')}")
+
+    def clear_inspect_session(self, v, k):
+        rows = self.backend.get("firewall/states", {"limit": 5000}) or []
+        st = next((x for x in rows if str(x.get("id")) == v[0]), None)
+        if st is None:
+            raise CliError(f"% Session {v[0]} not found")
+        src = (st.get("source") or "").rsplit(":", 1)[0]
+        dst = (st.get("destination") or "").rsplit(":", 1)[0]
+        n = core.kill_states(self.backend, src, dst)
+        self.p(f"% Cleared {n} session(s) between {src} and {dst}")
 
     def show_archive(self, v, k):
         revs = self.backend.get("diagnostics/config_history/revisions") or []
@@ -2000,13 +2156,12 @@ class IosShell(core.ShellBase):
         self.p("Commits made with this CLI: 'show archive log config all'.")
 
     def show_rollback_timer(self, v, k):
-        pid = self.committer.pending_id
-        if not pid:
+        if self.revert_mark is None:
             self.p("% No Rollback Confirmed Change pending")
             return
-        e = next((x for x in self.committer.journal() if x["id"] == pid), {})
-        self.p(f"Commit {pid} by {e.get('user', '?')} at {e.get('time', '?')} is waiting for "
-               f"'configure confirm'; it rolls back automatically if the timer runs out.")
+        left = max(0, int((self.revert_deadline - dt.datetime.now()).total_seconds()))
+        self.p(f"Timer value: {left // 60} min {left % 60} sec")
+        self.p(f"Changes made since the timer started: {len(self._since(self.revert_mark))}")
 
     def show_tech(self, v, k):
         for title, fn in (("show version", self.show_version), ("show running-config", self.show_run),
@@ -2047,8 +2202,8 @@ def main(argv=None):
     core.audit(shell.tool, backend.label, "login")
     print(f"ios-pfsense {VERSION}: Cisco IOS-style CLI for pfSense "
           f"({shell.host}, pfSense {shell.live['version']}, {backend.label})")
-    print("Changes are staged. 'commit' applies them; rule and interface changes need "
-          "'commit confirmed <minutes>' then 'configure confirm'.")
+    print("Configuration lines take effect at once, as on IOS. Safety net: "
+          "'configure terminal revert timer <minutes>', then 'configure confirm'.")
     print()
     shell.loop()
 
