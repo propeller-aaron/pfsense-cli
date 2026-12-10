@@ -11,13 +11,16 @@ PAN-OS can manage a pfSense firewall with the commands they already know.
 Both use `pfsense_core.py` (pfSense REST API, change journal, undo, audit log).
 
 The aim is to behave like the real devices, so a Cisco or Palo Alto admin can work as they
-are used to. Commands that have no pfSense equivalent answer with the reason instead of
+are used to: the same commands, the same output layouts (`show version`, `show ip route`,
+`show session all`, `show log traffic` look as they do on the device), and the same way of
+applying changes. Commands that have no pfSense equivalent answer with the reason instead of
 "Invalid input".
 
 > **Status: early.** Tested against the built-in mock firewall
 > (`python -m unittest discover -s tests`) and end to end on a real **pfSense CE 2.9.2**
-> with REST API v2, including a live attack-and-response drill (port scan, held
-> connection, block, session kill, revert). Not yet run on pfSense Plus or OPNsense.
+> with REST API v2, over REST and over SSH, including a live attack-and-response drill
+> (port scan, held connection, block, session kill, revert). Not yet run on pfSense Plus
+> or OPNsense. Open work is listed in [TODO.md](TODO.md).
 
 ## Requirements
 
@@ -129,7 +132,16 @@ firewall, and work from a path the change does not touch.
 pfSense filters traffic **as it enters an interface**, first match wins, and each interface
 has its own rule list. Both scripts put their rules **at the top** of that list and finish
 with a deny-all, matching vendor behaviour. Rules made in the pfSense GUI stay below and stop
-matching on that interface; you get a warning when that happens.
+matching on that interface, just as applying a new access-group replaces the old one on a
+router:
+
+- IOS shows the GUI rules of each interface as a read-only access list named
+  `pfSense_<interface>` (`show access-lists`); names starting with `pfSense_` are reserved.
+  Binding your own ACL to the interface replaces it, silently, as on IOS.
+- PAN-OS lists GUI rules in `show running security-policy` under their pfSense
+  description. A commit that puts interzone-default above them prints the usual
+  `Warning: vsys1: Security Policy: Rule 'interzone-default' shadows rule '...'`, and the
+  shadowed rules are listed after interzone-default.
 
 Rules created by these tools are tagged in their description (`[ext-acl WEB 10]`,
 `[pan ALLOW-WEB 1]`) so the tools can read them back. Don't edit those tags in the GUI.
@@ -141,8 +153,8 @@ The two scripts won't manage the same interface.
 |---|---|
 | `show ip interface brief`, `show interfaces [name]` | Interface status |
 | `show ip route [static\|connected]` | Interface networks and static routes (not the live kernel table) |
-| `show access-lists [name]` | Managed ACLs, plus the GUI rules on each interface (read-only) |
-| `show running-config` | Interfaces, routes and ACLs rebuilt in IOS form |
+| `show access-lists [name]` | Managed ACLs with `(N matches)` from pf's counters, plus each interface's GUI rules as `pfSense_<interface>` |
+| `show running-config` | Interfaces (with `description pfSense <id> (<port>)`), routes, ACLs, logging, NTP and line settings in IOS form |
 | `interface <name>` | A pfSense interface, by name (`LAN`), id (`opt1`) or port (`igb1`) |
 | `shutdown` / `no shutdown` | Interface enable |
 | `ip address A.B.C.D M.M.M.M` | Static IPv4 address (static interfaces only) |
@@ -169,13 +181,15 @@ Exec commands and views (read-only, or local to this computer):
 |---|---|
 | `ping HOST [repeat N] [source IP\|INTERFACE]` | Ping from the firewall (Diagnostics > Ping), shown as `!!!!!` |
 | `traceroute HOST` | ICMP traceroute from the firewall, up to 15 hops |
-| `show version`, `show hardware`, `show inventory`, `show environment` | Version, uptime, platform, CPU, serial, temperature |
-| `show processes [cpu]`, `show memory` | CPU and memory use, and pfSense services with their state |
+| `show version`, `show hardware`, `show inventory`, `show environment` | Version, uptime, platform, CPU, serial, temperature, in the IOS layouts |
+| `show processes [cpu]`, `show memory` | CPU utilization line and the firewall's process table; physical memory in the Processor pool layout |
 | `show arp`, `show ip arp` | The firewall's ARP table |
 | `show hosts` | Domain, DNS servers and DNS Resolver host overrides |
 | `show ntp associations`, `show ntp status` | Live NTP peers and sync state from the firewall |
-| `show logging` | Remote syslog settings, the last 100 system log lines, then firewall log entries as `%SEC-6-IPACCESSLOGP` |
-| `show archive` | pfSense configuration history (every change, from any source) |
+| `show logging` | The IOS logging header (buffer, trap, remote hosts), then the system log as `%SYS-<severity>-<PROCESS>` lines and firewall log entries as `%SEC-6-IPACCESSLOGP`, in time order |
+| `show archive` | pfSense configuration history as `config-history:N` archives |
+| `show archive log config all` | Changes made with these tools and pfSense's own history (GUI, API), oldest first |
+| `show ip inspect sessions [detail]` | The state table as `Session N (src:port)=>(dst:port) proto SIS_OPEN` |
 | `show protocols`, `show clock [detail]`, `show users`, `where`, `systat`, `show tech-support` | As on IOS |
 | `copy running-config file:PATH`, `write terminal` | Save or print the IOS-style configuration |
 | `reload` | Reboot the firewall (asks first) |
@@ -215,13 +229,15 @@ have no pfSense equivalent (`boot`, `config-register`, `banner`, `service`, `dir
 | `set network dns-proxy P static-entries E domain FQDN address [ IP ]` | DNS Resolver host override |
 | `set network dhcp interface IF server ip-pool\|mode\|option ...\|reserved IP mac MAC` | DHCP server range, options and static mappings |
 | `save config to FILE`, `load config from FILE` | Set-format file on this computer |
-| `show interface all`, `show routing route`, `show running security-policy`, `show config running\|candidate\|diff`, `show jobs all` | Status and config views |
+| `show interface all\|NAME`, `show routing route`, `show running security-policy`, `show config running\|candidate\|diff`, `show jobs all` | Status and config views. The security policy includes the GUI rules and interzone-default; the NAT policy includes GUI port forwards |
+| `show log traffic [query]`, `show log system`, `show log config` | Firewall log (newest first, three lines per entry as on PAN-OS), system log with severities, configuration history |
+| `show session all`, `show session id N`, `show session info` | The pf state table in PAN-OS form (application guessed from the port, zones from interface networks) |
 | `set cli config-output-format set` | `show` in set-command format |
 | `show system info\|resources\|environmentals\|disk-space\|services\|software status` | Version, uptime, CPU, memory, temperature, disk, services |
 | `show arp all`, `show mac all`, `show neighbor interface all`, `show ntp` | ARP, IPv6 neighbours, NTP peers |
 | `show running nat-policy`, `show dns-proxy static-entries`, `show dhcp server lease\|settings` | NAT, DNS and DHCP state |
-| `show high-availability state`, `show vpn ike-sa\|ipsec-sa\|flow`, `show routing summary`, `show counter global` | CARP, IPsec, routes, pf counters |
-| `ping [count N] [source X] host H`, `traceroute [source X] host H` | From the firewall |
+| `show high-availability state`, `show vpn ike-sa\|ipsec-sa\|flow`, `show routing summary`, `show counter global` | CARP, IPsec, routes; pf's counters under the PAN-OS names (`pkt_recv`, `session_allocated`, `flow_policy_deny`, ...) |
+| `ping [count N] [source X] host H`, `traceroute [source X] host H` | From the firewall, in the Linux layout PAN-OS prints (traceroute up to 30 hops) |
 | `test security-policy-match from Z to Z source IP destination IP protocol N destination-port P`, `test routing fib-lookup virtual-router default ip IP` | Which rule or route matches |
 | `request restart system`, `request shutdown system`, `request tech-support dump` | Reboot, halt (ask first), system summary |
 | `set cli pager on\|off`, `set cli terminal height\|width N` | Paging |
@@ -236,6 +252,15 @@ port), `from any`, decryption, User-ID, security profiles, Panorama, GlobalProte
 `commit confirmed` (a Junos command, not PAN-OS). Commands from the PAN-OS CLI reference
 with no pfSense equivalent answer with the reason.
 
+## Where the output comes from
+
+The layouts are the vendors'; the values are pfSense's. Fields pfSense has no notion of are
+filled the way an unlicensed or plain device shows them (`app-version: 0`, `src user:
+unknown`, `HA not enabled`, `Configuration register is 0x2102`). Some commands read the
+firewall through its shell (`ps`, `df`, `sysctl`, `pfctl`, `date`, `ntpq`, `ndp`): over
+SSH when connected, otherwise through the REST API's command prompt. Times in logs and
+history are the firewall's own.
+
 ## Monitoring and incident response
 
 Both scripts read pfSense's filter log, state table and pf rule counters, and respond with
@@ -245,7 +270,8 @@ on an IOS entry; PAN-OS rules log by default). pfSense's own default deny always
 | Task | IOS | PAN-OS |
 |---|---|---|
 | Watch the log live | `terminal monitor` / `terminal no monitor` | (re-run `show log traffic`) |
-| Read the log | `show logging \| include 203.0.113.9` | `show log traffic src in 203.0.113.9`, `dst in`, `sport equal`, `dport equal`, `action equal deny`, `rule equal NAME` |
+| Read the log | `show logging \| include 203.0.113.9` | `show log traffic src in 203.0.113.9`, `dst in`, `sport equal`, `dport equal`, `action equal deny`, `rule equal NAME` (fields can be combined) |
+| Who changed what | `show archive log config all` | `show log config`, `show log system` |
 | Rule hit counts | `show ip access-lists` (`(N matches)`), `clear ip access-list counters` | `show counter global` |
 | Open connections | `show ip inspect sessions [detail]` | `show session all`, `show session id N`, `show session info` |
 | Kill connections | `clear ip inspect session N` | `clear session id N`, `clear session all filter source IP [destination IP]`, `clear session all` |

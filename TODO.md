@@ -31,5 +31,4 @@ can come from a `.env` file (see README and `.env.example`).
 4. Add tests for the new formats (show session all/id, show counter global, show log
    system/config, show interface, show routing route, IOS show version/interfaces/
    logging/archive) so later edits don't drift.
-5. README: refresh any example output blocks to the new layouts.
-6. Later, by request only: OPNsense support; an ASA/FTD-style CLI.
+5. Later, by request only: OPNsense support; an ASA/FTD-style CLI.
