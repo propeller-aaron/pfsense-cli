@@ -761,10 +761,13 @@ class MockAPI:
                 self._save()
                 out = f"killed {before - len(db['states'])} states from 1 sources and 0 destinations"
             elif cmd == "pfctl -vvsr":
-                lines = []
-                for i, r in enumerate(db["rules"]):
-                    lines.append(f"@{i} {r.get('type', 'pass')} quick ridentifier {r.get('tracker')}")
-                    n = db.setdefault("counters", {}).get(str(r.get("tracker")), 7 * (i + 1))
+                lines = ['@0 block drop in log inet all label "Default deny rule IPv4" '
+                         'ridentifier 1000000103',
+                         "  [ Evaluations: 99  Packets: 3  Bytes: 0  States: 0 ]"]
+                for i, r in enumerate(db["rules"], 1):
+                    lines.append(f"@{i} {r.get('type', 'pass')} quick label "
+                                 f"\"descr={r.get('descr') or ''}\" ridentifier {r.get('tracker')}")
+                    n = db.setdefault("counters", {}).get(str(r.get("tracker")), 7 * i)
                     lines.append(f"  [ Evaluations: 99  Packets: {n}  Bytes: 0  States: 0 ]")
                 out = "\n".join(lines)
             elif cmd == "pfctl -z":
@@ -776,13 +779,40 @@ class MockAPI:
                 db["states"] = []
                 self._save()
                 out = f"{n} states cleared"
+            elif cmd == "pfctl -si":
+                out = ("Status: Enabled for 3 days 04:00:00           Debug: Urgent\n\n"
+                       "State Table                          Total             Rate\n"
+                       f"  current entries                        {len(db['states'])}\n"
+                       "  searches                          184220            0.7/s\n"
+                       "  inserts                             4120            0.0/s\n"
+                       "  removals                            4119            0.0/s\n"
+                       "Counters\n"
+                       "  match                              12001            0.0/s\n"
+                       "  state-mismatch                        14            0.0/s\n")
+            elif cmd.startswith("date "):
+                out = dt.datetime.now().strftime(cmd.split('"')[1].lstrip("+").replace("%Z", "MST"))
+            elif cmd == "sysctl -n hw.physmem":
+                out = "8455716864"
+            elif cmd == "df -h":
+                out = ("Filesystem      Size    Used   Avail Capacity  Mounted on\n"
+                       "/dev/ufsid/1     27G    3.1G     22G    12%    /\n"
+                       "devfs           1.0K      0B    1.0K     0%    /dev")
+            elif cmd.startswith("ps "):
+                out = ("  PID USER     VSZ   RSS %CPU     TIME COMMAND\n"
+                       "    1 root   11800  1104  0.0  0:00.02 init\n"
+                       "  512 root   24660  8120  1.2  2:11.40 pf\n"
+                       "  640 root   21008  9800  0.4  0:42.15 sshd\n"
+                       "  700 unbound 61228 30120 0.8  1:03.99 unbound")
+            elif cmd == "ndp -an":
+                out = ("Neighbor                             Linklayer Address  Netif Expire    S Flags\n"
+                       "fe80::1%mvneta1                      02:00:00:00:00:02  mvneta1 permanent R")
             elif cmd.startswith("ntpq"):
                 out = ("     remote           refid      st t when poll reach   delay   offset  jitter\n"
                        "==============================================================================\n"
                        " 0.pool.ntp.org  .POOL.          16 p    -   64    0    0.000   +0.000   0.000\n"
                        "*192.0.2.123     .GPS.            1 u   33   64  377   12.110   -0.215   0.310")
             else:
-                raise ApiError("POST diagnostics/command_prompt: the mock only runs traceroute and ntpq")
+                raise ApiError(f"POST diagnostics/command_prompt: the mock does not run '{cmd}'")
             return {"output": out, "result_code": 0}
         if method == "POST" and path == "diagnostics/reboot":
             self.rebooted = True
@@ -1669,7 +1699,7 @@ class Committer:
             except (ApiError, CliError) as e:
                 self.out(f"% Could not end open connections for {src or 'any'} -> {dst or 'any'}: {e}")
         if total:
-            self.out(f"Ended {total} open connection(s) that the new deny entries match.")
+            audit(self.tool, self.backend.label, "deny-ended-connections", {"count": total})
 
     def _iface_ids(self):
         if not hasattr(self, "_ifids"):
@@ -1846,6 +1876,7 @@ def clear_rule_counters(backend):
 
 class ShellBase:
     tool = "pfsense-cli"
+    API_ERROR = "% pfSense API error: {}"
     ns_re = r"^$"  # tags this front end manages
 
     def __init__(self, backend):
@@ -2066,7 +2097,7 @@ class ShellBase:
                 for l in self.error_lines(line, e, shifted):
                     self.p(l)
             except ApiError as e:
-                self.p(f"% pfSense API error: {e}")
+                self.p(self.API_ERROR.format(e))
         finally:
             if filt is not None:
                 lines, self.capture = self.capture, None
@@ -2167,14 +2198,89 @@ class ShellBase:
         audit(self.tool, self.backend.label, "logout")
 
 
+ENV_KEYS = ("HOST", "API_KEY", "KEY_FILE", "CA_CERT", "INSECURE", "SSH", "SSH_PORT", "SSH_KEY",
+            "SSH_OPTIONS")
+
+
+def read_env_file(path):
+    """KEY=VALUE lines of a .env file: # comments, blank lines, 'export ' and quotes allowed."""
+    out = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            key, eq, val = line.partition("=")
+            key, val = key.strip(), val.strip()
+            if not eq or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                raise SystemExit(f"{path} line {n}: expected KEY=VALUE")
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+                val = val[1:-1]
+            else:
+                val = re.sub(r"\s+#.*$", "", val)
+            out[key] = val
+    return out
+
+
+def apply_env(args):
+    """Fill options not given on the command line from the environment and the .env file.
+    Order: command line, then environment variables, then the file. With --profile NAME,
+    PFSENSE_<NAME>_<KEY> is used first, then PFSENSE_<KEY>."""
+    path = getattr(args, "env_file", None)
+    given = path is not None
+    path = path or ".env"
+    fileenv = {}
+    if os.path.isfile(path):
+        fileenv = read_env_file(path)
+    elif given:
+        raise SystemExit(f"--env-file {path}: no such file")
+    prof = (getattr(args, "profile", None) or "").upper().replace("-", "_")
+
+    def get(key):
+        names = ([f"PFSENSE_{prof}_{key}"] if prof else []) + [f"PFSENSE_{key}"]
+        for n in names:
+            if n in os.environ:
+                return os.environ[n]
+            if n in fileenv:
+                return fileenv[n]
+        return None
+    if prof and not any(f"PFSENSE_{prof}_{k}" in os.environ or f"PFSENSE_{prof}_{k}" in fileenv
+                        for k in ENV_KEYS):
+        raise SystemExit(f"--profile {args.profile}: no PFSENSE_{prof}_* settings found")
+
+    def yes(x):
+        return (x or "").strip().lower() in ("1", "yes", "true", "on")
+    if not args.host:
+        args.host = get("HOST")
+    args.api_key = get("API_KEY")
+    if not args.key_file and get("KEY_FILE"):
+        args.key_file = os.path.expanduser(get("KEY_FILE"))
+    if not args.ca_cert and get("CA_CERT"):
+        args.ca_cert = os.path.expanduser(get("CA_CERT"))
+    if not args.insecure and yes(get("INSECURE")):
+        args.insecure = True
+    ssh = get("SSH")
+    if args.ssh is None and ssh and ssh.strip().lower() not in ("0", "no", "false", "off"):
+        args.ssh = "" if yes(ssh) else ssh.strip()
+    if args.ssh_port is None and get("SSH_PORT"):
+        args.ssh_port = int(get("SSH_PORT"))
+    if not args.ssh_key and get("SSH_KEY"):
+        args.ssh_key = os.path.expanduser(get("SSH_KEY"))
+    if not args.ssh_option and get("SSH_OPTIONS"):
+        args.ssh_option = [o.strip() for o in re.split(r"[;,]", get("SSH_OPTIONS")) if o.strip()]
+
+
 def connect(args, tool):
-    """Build a Backend from common command-line arguments."""
+    """Build a Backend from common command-line arguments (and the .env file)."""
     if args.mock:
         api = MockAPI(args.mock_state, honor_placement=not args.mock_no_placement)
         return Backend(api, "mock" if not args.mock_state else "mock-" + os.path.basename(args.mock_state))
+    apply_env(args)
     if not args.host:
-        raise SystemExit("--host is required (or use --mock)")
-    key = os.environ.get("PFSENSE_API_KEY")
+        raise SystemExit("--host is required (or PFSENSE_HOST in .env, or --mock)")
+    key = args.api_key
     if args.key_file:
         with open(args.key_file, encoding="utf-8") as f:
             key = f.read().strip()
@@ -2196,9 +2302,13 @@ def connect(args, tool):
 
 
 def add_common_args(p):
-    p.add_argument("--host", help="pfSense address, e.g. 192.168.10.1")
+    p.add_argument("--host", help="pfSense address, e.g. 192.168.1.1 (default: PFSENSE_HOST)")
     p.add_argument("--key-file", help="file holding your pfSense API key "
-                   "(default: PFSENSE_API_KEY, or a prompt)")
+                   "(default: PFSENSE_KEY_FILE, PFSENSE_API_KEY, or a prompt)")
+    p.add_argument("--env-file", metavar="FILE",
+                   help="settings file of PFSENSE_* lines (default: .env in this folder)")
+    p.add_argument("--profile", metavar="NAME",
+                   help="use the PFSENSE_<NAME>_* settings, for files that list several firewalls")
     p.add_argument("--ca-cert", help="CA or certificate file to verify the firewall's HTTPS")
     p.add_argument("--insecure", action="store_true",
                    help="do not verify the firewall's HTTPS certificate (self-signed)")

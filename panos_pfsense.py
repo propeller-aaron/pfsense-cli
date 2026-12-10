@@ -19,8 +19,10 @@ import copy
 import datetime as dt
 import getpass
 import ipaddress
+import json
 import os
 import re
+import socket
 import sys
 
 import pfsense_core as core
@@ -1571,7 +1573,117 @@ SET_NA = [
 # The shell
 # --------------------------------------------------------------------------
 
+def fw_timezone(backend):
+    """The firewall's UTC offset, so times from pfSense's history match its own logs."""
+    try:
+        z = backend.shell('date "+%z"', 20).strip()
+        sign = -1 if z.startswith("-") else 1
+        return dt.timezone(sign * dt.timedelta(hours=int(z[1:3]), minutes=int(z[3:5])))
+    except (core.ApiError, ValueError, IndexError):
+        return None
+
+
+def pan_uptime(text):
+    """pfSense '3 Days 04 Hours 12 Minutes' -> PAN-OS '3 days, 4:12:00'."""
+    d = {u.lower(): int(n) for n, u in re.findall(r"(\d+)\s+(Day|Hour|Minute|Second)", text or "", re.I)}
+    return f"{d.get('day', 0)} days, {d.get('hour', 0)}:{d.get('minute', 0):02}:{d.get('second', 0):02}"
+
+
+def pan_media(media):
+    m = re.search(r"(\d+)(G|M)?base", media or "", re.I)
+    mbps = "ukn"
+    if m:
+        mbps = int(m.group(1)) * (1000 if (m.group(2) or "").upper() == "G" else 1)
+    return mbps, ("half" if "half" in (media or "") else ("full" if m else "ukn"))
+
+
+PAN_APPS = {"20": "ftp", "21": "ftp", "22": "ssh", "23": "telnet", "25": "smtp", "53": "dns",
+            "80": "web-browsing", "110": "pop3", "123": "ntp", "143": "imap", "161": "snmp",
+            "389": "ldap", "443": "ssl", "445": "ms-ds-smb", "514": "syslog", "636": "ldap",
+            "1433": "mssql-db", "3306": "mysql", "3389": "ms-rdp", "5432": "postgres",
+            "5900": "vnc", "8080": "web-browsing", "8443": "ssl"}
+
+
+def pan_app(proto, dport):
+    proto = (proto or "").lower()
+    if proto in ("icmp", "1"):
+        return "ping"
+    return PAN_APPS.get(str(dport or ""), "incomplete")
+
+
+MONTHS = {m: i for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
+
+
+def pan_time(text):
+    """'Dec 10 09:11:00' (syslog) -> '2026/12/10 09:11:00'."""
+    m = re.match(r"(\w{3})\s+(\d+) (\d\d:\d\d:\d\d)", text or "")
+    if not m:
+        return text or ""
+    now = dt.datetime.now()
+    mon = MONTHS.get(m.group(1), now.month)
+    year = now.year - (1 if mon > now.month else 0)
+    return f"{year}/{mon:02}/{int(m.group(2)):02} {m.group(3)}"
+
+
+def split_syslog(text):
+    m = re.match(r"(\w{3}\s+\d+ \d\d:\d\d:\d\d) \S+ ([\w./-]+?)(?:\[\d+\])?: (.*)$", text or "")
+    if not m:
+        return "", "", text
+    return pan_time(m.group(1)), m.group(2).split("/")[-1], m.group(3)
+
+
+def age_secs(text):
+    try:
+        parts = [int(x) for x in (text or "0").split(":")]
+    except ValueError:
+        return 0
+    s = 0
+    for p in parts:
+        s = s * 60 + p
+    return s
+
+
+def pan_start(age):
+    return (dt.datetime.now() - dt.timedelta(seconds=age_secs(age))).strftime("%a %b %d %H:%M:%S %Y")
+
+
+def pan_lease(ends):
+    try:
+        return dt.datetime.strptime(ends, "%Y/%m/%d %H:%M:%S").strftime("%a %b %d %H:%M:%S %Y")
+    except (TypeError, ValueError):
+        return ends or ""
+
+
+def linux_ping(text):
+    """FreeBSD ping output -> the Linux iputils layout PAN-OS prints."""
+    out = []
+    for l in text.splitlines():
+        m = re.match(r"PING (\S+) \((\S+)\): (\d+) data bytes", l)
+        if m:
+            out.append(f"PING {m.group(1)} ({m.group(2)}) {m.group(3)}({int(m.group(3)) + 28}) "
+                       f"bytes of data.")
+            continue
+        m = re.match(r"(\d+ bytes from \S+) icmp_seq=(\d+) (ttl=\d+) time=([\d.]+) ms", l)
+        if m:
+            out.append(f"{m.group(1)} icmp_seq={int(m.group(2)) + 1} {m.group(3)} "
+                       f"time={float(m.group(4)):.3f} ms")
+            continue
+        m = re.match(r"(\d+) packets transmitted, (\d+) packets received, ([\d.]+)% packet loss", l)
+        if m:
+            sent, recv = int(m.group(1)), int(m.group(2))
+            out.append(f"{sent} packets transmitted, {recv} received, "
+                       f"{round(float(m.group(3)))}% packet loss, time {max(sent - 1, 0) * 1000}ms")
+            continue
+        m = re.match(r"round-trip min/avg/max/stddev = (\S+) ms", l)
+        if m:
+            out.append(f"rtt min/avg/max/mdev = {m.group(1)} ms")
+            continue
+        out.append(l)
+    return out
+
+
 class PanShell(core.ShellBase):
+    API_ERROR = "Server error : {}"
     tool = "panos-pfsense"
     ns_re = r"^\[(pan|pan-default) "
 
@@ -2069,94 +2181,248 @@ class PanShell(core.ShellBase):
         self.output_format = k[-1]
 
     def show_clock(self, v, k):
-        self.p(dt.datetime.now().astimezone().strftime("%a %b %d %H:%M:%S %Z %Y"))
+        self.p(self._fw_date("%a %b %d %H:%M:%S %Z %Y"))
+
+    def _fw_date(self, fmt):
+        try:
+            return self.backend.shell(f'date "+{fmt}"', 20).strip()
+        except core.ApiError:
+            return dt.datetime.now().strftime(fmt.replace("%Z ", ""))
 
     def show_sysinfo(self, v, k):
         self.refresh()
         s = self._system()
         st = self.live["settings"]
+        m = pan_model(self.live)
+        mgmt = next((it for it in m["interfaces"].values() if it["name"].upper() == "LAN"),
+                    next(iter(m["interfaces"].values()), None))
+        ip, pfx = (None, None)
+        if mgmt:
+            ip = mgmt["ipaddr"] if mgmt["typev4"] == "static" else mgmt.get("live_ip")
+            pfx = mgmt["subnet"] if mgmt["typev4"] == "static" else mgmt.get("live_subnet")
+        gw = next((g.get("gateway") for g in self.live["gateways"].values()
+                   if g.get("default") and parse_ip(g.get("gateway") or "")), None)
+        plat = s.get("platform") or ""
         self.p(f"hostname: {self.host}")
+        self.p(f"ip-address: {ip or 'unknown'}")
+        self.p("public-ip-address: unknown")
+        self.p(f"netmask: {ipaddress.IPv4Network(f'0.0.0.0/{pfx}').netmask if pfx else 'unknown'}")
+        self.p(f"default-gateway: {gw or 'unknown'}")
+        self.p(f"ip-assignment: {'dhcp' if mgmt and mgmt['typev4'] == 'dhcp' else 'static'}")
+        self.p("ipv6-address: unknown")
+        self.p(f"mac-address: {(mgmt or {}).get('mac') or 'unknown'}")
+        self.p(f"time: {self._fw_date('%a %b %d %H:%M:%S %Y')}")
+        self.p(f"uptime: {pan_uptime(s.get('uptime'))}")
+        self.p(f"family: {'vm' if 'QEMU' in plat or 'VM' in plat else 'pfsense'}")
+        self.p(f"model: {plat or 'pfSense'}")
+        self.p(f"serial: {s.get('serial') or s.get('netgate_id') or 'unknown'}")
+        self.p(f"sw-version: {self.live['version']}")
+        self.p("app-version: 0")
+        self.p("av-version: 0")
+        self.p("threat-version: 0")
+        self.p("wildfire-version: 0")
+        self.p("url-filtering-version: 0")
         self.p(f"domain: {(st.get('hostname') or {}).get('domain') or ''}")
-        self.p(f"uptime: {s.get('uptime', 'unknown')}")
-        self.p(f"model: {s.get('platform') or 'pfSense'}")
-        self.p(f"serial: {s.get('serial') or 'unknown'}")
-        self.p(f"sw-version: pfSense {self.live['version']}")
-        self.p(f"time-zone: {(st.get('timezone') or {}).get('timezone') or 'unknown'}")
-        self.p(f"cli: panos-pfsense {VERSION}")
-        self.p(f"management: {self.backend.label} (pfSense REST API)")
-        self.p(f"interfaces: {len(self.live['interfaces'])}")
+        self.p("multi-vsys: off")
+        self.p("operational-mode: normal")
 
     def show_interface(self, v, k):
         self.refresh()
         m = pan_model(self.live)
-        ids = list(m["interfaces"])
-        if v:
+        stats = {x.get("hwif"): x for x in self.backend.get("status/interfaces") or []}
+        if v and v[0] not in ("all", "hardware", "logical"):
             iid = zone_of(m, v[0])
             if iid is None:
                 raise CliError(f"Interface {v[0]} does not exist.")
-            ids = [iid]
-        self.p(f"total configured interfaces: {len(m['interfaces'])}")
-        self.p("")
-        self.p(f"{'name':<14}{'id':<7}{'port':<15}{'state':<9}{'zone':<12}address")
-        self.p("-" * 78)
+            return self._show_one_interface(m, iid, stats.get(m["interfaces"][iid]["hwif"], {}))
+        ids = list(m["interfaces"])
+        hw = []
         for iid in ids:
+            h = m["interfaces"][iid]["hwif"].split(".")[0]
+            if h not in [x[0] for x in hw]:
+                hw.append((h, iid))
+        self.p(f"total configured hardware interfaces: {len(hw)}")
+        self.p("")
+        self.p(f"{'name':<24}{'id':<6}{'speed/duplex/state':<30}mac address")
+        self.p("-" * 80)
+        for n, (h, iid) in enumerate(hw, 16):
             it = m["interfaces"][iid]
-            state = "down" if not it["enable"] else ("up" if it["status"] == "up" else "down")
-            if it["typev4"] == "static" and it["ipaddr"]:
-                addr = f"{it['ipaddr']}/{it['subnet']}"
-            elif it.get("live_ip"):
-                addr = f"{it['live_ip']}/{it['live_subnet']} (dhcp)"
-            else:
-                addr = "N/A"
-            self.p(f"{it['name'][:13]:<14}{iid:<7}{it['hwif'][:14]:<15}{state:<9}"
-                   f"{it['name'][:11]:<12}{addr}")
+            x = stats.get(it["hwif"], {})
+            mbps, duplex = pan_media(x.get("media"))
+            state = "up" if it["enable"] and it["status"] == "up" else "down"
+            self.p(f"{h[:23]:<24}{n:<6}{f'{mbps}/{duplex}/{state}':<30}{it['mac'] or ''}")
+        self.p("")
+        self.p("aggregation groups: 0")
+        self.p("")
+        self.p(f"total configured logical interfaces: {len(ids)}")
+        self.p("")
+        self.p(f"{'name':<20}{'id':<6}{'vsys':<5}{'zone':<17}{'forwarding':<25}{'tag':<7}address")
+        self.p("-" * 19 + " " + "-" * 5 + " " + "-" * 4 + " " + "-" * 16 + " " + "-" * 24
+               + " " + "-" * 6 + " " + "-" * 18)
+        for n, iid in enumerate(ids, 16):
+            it = m["interfaces"][iid]
+            tag = it["hwif"].split(".")[1] if "." in it["hwif"] else "0"
+            self.p(f"{it['name'][:19]:<20}{n:<6}{'1':<5}{it['name'][:16]:<17}{'vr:default':<25}"
+                   f"{tag:<7}{self._addr_of(it) or 'N/A'}")
+
+    @staticmethod
+    def _addr_of(it):
+        if it["typev4"] == "static" and it["ipaddr"]:
+            return f"{it['ipaddr']}/{it['subnet']}"
+        if it.get("live_ip"):
+            return f"{it['live_ip']}/{it['live_subnet']}"
+        return None
+
+    def _show_one_interface(self, m, iid, x):
+        it = m["interfaces"][iid]
+        mbps, duplex = pan_media(x.get("media"))
+        state = "up" if it["enable"] and it["status"] == "up" else "down"
+        n = list(m["interfaces"]).index(iid) + 16
+        bar = "-" * 80
+        self.p(bar)
+        self.p(f"Name: {it['name']}, ID: {n}")
+        self.p("Link status:")
+        self.p(f"  Runtime link speed/duplex/state: {mbps}/{duplex}/{state}")
+        self.p("  Configured link speed/duplex/state: auto/auto/auto")
+        self.p("MAC address:")
+        self.p(f"  Port MAC address {it['mac'] or 'unknown'}")
+        self.p("Operation mode: layer3")
+        self.p(bar)
+        self.p(f"Name: {it['name']}, ID: {n}")
+        self.p("Operation mode: layer3")
+        self.p("Virtual router default")
+        self.p(f"Interface MTU {x.get('mtu') or 1500}")
+        self.p(f"Interface IP address: {self._addr_of(it) or 'N/A'}")
+        self.p(f"Interface IP address (dynamic): {'yes' if it['typev4'] == 'dhcp' else 'no'}")
+        self.p("Interface management profile: N/A")
+        self.p(f"Zone: {it['name']}, virtual system: vsys1")
+        self.p("Adjust TCP MSS: no")
+        self.p(bar)
+        self.p("Hardware interface counters read from CPU:")
+        self.p(bar)
+        for name, val in (("bytes received", x.get("inbytes", 0)),
+                          ("bytes transmitted", x.get("outbytes", 0)),
+                          ("packets received", x.get("inpkts", 0)),
+                          ("packets transmitted", x.get("outpkts", 0)),
+                          ("receive errors", x.get("inerrs", 0)),
+                          ("transmit errors", x.get("outerrs", 0)),
+                          ("collisions", x.get("collisions", 0))):
+            self.p(f"{name:<30}{val}")
+        self.p(bar)
 
     def show_route(self, v, k):
         self.refresh()
         m = pan_model(self.live)
-        self.p("flags: A:active, C:connect, S:static")
+        self.p("flags: A:active, ?:loose, C:connect, H:host, S:static, ~:internal, R:rip, O:ospf, B:bgp,")
+        self.p("       Oi:ospf intra-area, Oo:ospf inter-area, O1:ospf ext-type-1, O2:ospf ext-type-2, "
+               "E:ecmp, M:multicast")
         self.p("")
-        self.p("VIRTUAL ROUTER: default (pfSense)")
+        self.p("")
+        self.p("VIRTUAL ROUTER: default (id 1)")
         self.p("  ==========")
-        self.p(f"{'destination':<20}{'nexthop':<18}{'metric':<8}{'flags':<7}interface")
+        self.p(f"{'destination':<44}{'nexthop':<40}{'metric':<7}{'flags':<11}{'age':<6}"
+               f"{'interface':<19}next-AS")
+        rows = self._route_rows(m)
+        for net, nh, metric, flags, ifn in rows:
+            self.p(f"{str(net):<44}{nh:<40}{metric:<7}{flags:<11}{'':<6}{ifn:<19}")
+        self.p("total routes shown: " + str(len(rows)))
+
+    def _route_rows(self, m):
         rows = []
+        for gw in self.live["gateways"].values():
+            if gw.get("default") and parse_ip(gw.get("gateway") or ""):
+                ifn = m["interfaces"].get(gw.get("interface"), {}).get("name", "")
+                rows.append((ipaddress.IPv4Network("0.0.0.0/0"), gw["gateway"], "10", "A S", ifn))
+                break
         for it in m["interfaces"].values():
             ip = it["ipaddr"] if it["typev4"] == "static" else it.get("live_ip")
             pfx = it["subnet"] if it["typev4"] == "static" else it.get("live_subnet")
             if ip and pfx and it["enable"]:
                 net = ipaddress.IPv4Network(f"{ip}/{pfx}", strict=False)
-                rows.append((net, f"{str(net):<20}{'0.0.0.0':<18}{'0':<8}{'A C':<7}{it['name']}"))
+                rows.append((net, ip, "0", "A C", it["name"]))
+                rows.append((ipaddress.IPv4Network(f"{ip}/32"), "0.0.0.0", "0", "A H", ""))
         for r in m["routes"]:
             g = m["gateways"].get(r["gateway"], {})
-            ifn = m["interfaces"].get(g.get("interface"), {}).get("name", "?")
-            rows.append((ipaddress.IPv4Network(r["network"]),
-                         f"{r['network']:<20}{str(r['nexthop'])[:17]:<18}{'10':<8}{'A S':<7}{ifn}"))
-        for _, line in sorted(rows, key=lambda x: (int(x[0].network_address), x[0].prefixlen)):
-            self.p(line)
-        self.p("")
-        self.p(f"total routes shown: {len(rows)}")
+            ifn = m["interfaces"].get(g.get("interface"), {}).get("name", "")
+            rows.append((ipaddress.IPv4Network(r["network"]), str(r["nexthop"]), "10", "A S", ifn))
+        return sorted(rows, key=lambda x: (int(x[0].network_address), x[0].prefixlen))
 
     def show_policy(self, v, k):
         self.refresh()
+        for i, (name, body) in enumerate(self._policy_list(), 1):
+            self._print_rule(name, i, body)
+
+    def _print_rule(self, name, idx, body):
+        self.p(f'"{name}; index: {idx}" {{')
+        for key, val in body:
+            self.p(f"        {key} {val};" if key != "icmp-unreachable:" else f"        {key} {val}")
+        self.p("}")
+        self.p("")
+
+    def _policy_list(self):
+        """Every rule pf evaluates, as PAN-OS shows them: this CLI's rules, then the ones
+        made in the pfSense GUI (named after their description), then interzone-default."""
         m = pan_model(self.live)
-        if not m["rules"]:
-            self.p("No security rules are managed by panos-pfsense on this firewall.")
-        for i, r in enumerate(m["rules"], 1):
-            self.p(f'"{r["name"]}; index: {i}" {{')
-            for key in ("from", "to", "source", "destination", "service", "application"):
-                self.p(f"        {key} {_member(r[key])};")
-            self.p(f"        action {r['action']};")
+        out = []
+        for r in m["rules"]:
             if r["disabled"]:
-                self.p("        disabled yes;")
-            self.p("}")
-            self.p("")
-        self.p('"interzone-default" { action deny; }   (added on every zone that has rules)')
-        names = {iid: it["name"] for iid, it in self.live["interfaces"].items()}
-        for iid, it in self.live["interfaces"].items():
-            gui = [r for r in self.live["rules"] if iid in r["interface"] and not tag_of(r)
-                   and not r.get("floating")]
-            if gui:
-                self.p(f"# {len(gui)} pfSense GUI rule(s) on {it['name']} are not managed here.")
+                continue
+            out.append((r["name"], self._rule_body(
+                _member(r["from"]), _member(r["source"]), _member(r["to"]),
+                _member(r["destination"]), f"0:{_member(r['application'])}/{_member(r['service'])}",
+                r["action"])))
+        names = self._rule_names()
+        # pf puts this CLI's deny under its own rules on a zone, so GUI rules on such a
+        # zone come after interzone-default and never match: list them after it
+        shut = {i for r in self.live["rules"] if (r.get("descr") or "").startswith(DEFAULT_TAG)
+                for i in r["interface"]}
+        later = []
+        for r in self.live["rules"]:
+            if tag_of(r) or r.get("disabled") or r.get("floating"):
+                continue
+            zones = [self.live["interfaces"].get(i, {}).get("name", i) for i in r["interface"]]
+            dest = later if set(r["interface"]) & shut else out
+            proto = r.get("protocol") or "any"
+            port = r.get("destination_port") or "any"
+            act = {"pass": "allow", "block": "drop", "reject": "reset-both"}.get(r.get("type"), "allow")
+            nm = names.get(str(r.get("tracker"))) or r.get("descr") or f"rule-{r.get('tracker')}"
+            v6 = r.get("ipprotocol") == "inet6"
+            dest.append((nm, self._rule_body(
+                _member(zones), self._pan_addr(r.get("source"), v6), "any",
+                self._pan_addr(r.get("destination"), v6), f"0:any/{proto}/any/{port}", act)))
+        out.append(("interzone-default", self._rule_body("any", "any", "any", "any",
+                                                         "0:any/any/any/any", "deny")))
+        return out + later
+
+    @staticmethod
+    def _rule_body(frm, src, to, dst, appsvc, action):
+        return [("from", frm), ("source", src), ("source-region", "none"), ("to", to),
+                ("destination", dst), ("destination-region", "none"), ("user", "any"),
+                ("category", "any"), ("application/service", appsvc), ("action", action),
+                ("icmp-unreachable:", "no"), ("terminal", "yes")]
+
+    def _pan_addr(self, x, v6=False):
+        """A pfSense rule address as PAN-OS shows it: a network, an address or an object."""
+        if x in (None, "", "any"):
+            return "any"
+        neg = x.startswith("!")
+        x = x[1:] if neg else x
+        ifs = self.live["interfaces"]
+        out = x
+        base = x[:-3] if x.endswith(":ip") else (x[:-2] if x.endswith("ip") and x[:-2] in ifs else None)
+        if v6 and (x in ifs or base in ifs):
+            out = ifs[x if x in ifs else base]["name"] + ("-net" if x in ifs else "-address")
+        elif x in ifs:
+            it = ifs[x]
+            a = it["ipaddr"] if it["typev4"] == "static" else it.get("live_ip")
+            p = it["subnet"] if it["typev4"] == "static" else it.get("live_subnet")
+            out = str(ipaddress.IPv4Network(f"{a}/{p}", strict=False)) if a and p else it["name"]
+        elif base in ifs:
+            it = ifs[base]
+            out = (it["ipaddr"] if it["typev4"] == "static" else it.get("live_ip")) or it["name"]
+        elif x == "(self)":
+            out = "any"
+        return f"!{out}" if neg else out
 
     def _show_tree(self, tree, path):
         node = tree_get(tree, path)
@@ -2213,17 +2479,13 @@ class PanShell(core.ShellBase):
 
     def show_jobs(self, v, k):
         entries = self.committer.journal()
-        self.p(f"{'Enqueued':<22}{'Dequeued':<11}{'ID':>5}  {'Type':<10}{'Status':<7}{'Result':<7}"
-               f"{'Completed':<11}Details")
-        self.p("-" * 110)
+        self.p(f"{'Enqueued':<22}{'Dequeued':<11}{'ID':>6}  {'PositionInQ':<42}{'Type':<14}"
+               f"{'Status':<7}{'Result':<7}Completed")
+        self.p("-" * 120)
         for n, e in reversed(list(enumerate(entries, 1))):
             t = e["time"][:19].replace("-", "/").replace("T", " ")
-            det = e.get("comment") or ""
-            if e["state"] in ("rolled-back", "rollback-failed"):
-                det = (det + "; " if det else "") + f"reverted ({e.get('rollback_reason', '')})"
-            self.p(f"{t:<22}{t[11:]:<11}{n:>5}  {'Commit':<10}{'FIN':<7}"
-                   f"{'OK' if e['state'] != 'rollback-failed' else 'FAIL':<7}{t[11:]:<11}"
-                   f"{e['user']}: {det}"[:200])
+            res = "FAIL" if e["state"] == "rollback-failed" else "OK"
+            self.p(f"{t:<22}{t[11:]:<11}{n:>6}  {'':<42}{'Commit':<14}{'FIN':<7}{res:<7}{t[11:]}")
 
     def exit_cfg(self, v, k):
         if self.path:
@@ -2403,18 +2665,17 @@ class PanShell(core.ShellBase):
             self.term_width = int(v[0])
 
     def show_cli_info(self, v, k):
-        self.p(f"User                   : {self.user}")
-        self.p(f"Current mode           : {'configure' if self.mode == 'config' else 'operational'}")
-        self.p(f"Pager                  : {'enabled' if self.term_length else 'disabled'}")
-        self.p(f"Terminal height        : {self.term_length}")
-        self.p(f"Terminal width         : {self.term_width}")
-        self.p(f"Config output format   : {self.output_format}")
-        self.p(f"Firewall               : {self.host} through {self.backend.label}")
+        self.p(f"Process ID              : {os.getpid()}")
+        self.p(f"Pager                   : {'enabled' if self.term_length else 'disabled'}")
+        self.p("Vsys configuration mode : disabled")
+        self.p(f"Config output format    : {self.output_format}")
+        self.p("Scripting mode          : off")
 
     def show_admins(self, v, k):
-        self.p(f"{'Admin':<16}{'From':<22}{'Client':<8}Session-start")
-        self.p("-" * 70)
-        self.p(f"{self.user[:15]:<16}{'this computer':<22}{'CLI':<8}{self.started}")
+        self.p(f"{'Admin':<17}{'From':<16}{'Client':<7}{'Session-start':<22}Idle-for")
+        self.p("-" * 80)
+        start = self.started[5:]
+        self.p(f"{self.user[:16]:<17}{socket.gethostname()[:15]:<16}{'CLI':<7}{start:<22}00:00:00s")
 
     # -- op: diagnostics ----------------------------------------------------
     def _src_ip(self, src):
@@ -2445,7 +2706,7 @@ class PanShell(core.ShellBase):
             body["source_address"] = self._src_ip(o["source"])
         self.flush()
         d = self.backend.post("diagnostics/ping", body, timeout=n * 3 + 15) or {}
-        for l in (d.get("output") or "").splitlines():
+        for l in linux_ping(d.get("output") or ""):
             self.p(l)
 
     def traceroute(self, v, k):
@@ -2456,9 +2717,11 @@ class PanShell(core.ShellBase):
         src = f"-s {self._src_ip(o['source'])} " if "source" in o else ""
         self.flush()
         d = self.backend.post("diagnostics/command_prompt",
-                              {"command": f"traceroute -I -n -w 1 -q 3 -m 15 {src}{host}"},
-                              timeout=90) or {}
+                              {"command": f"traceroute -I -n -w 1 -q 3 -m 30 {src}{host}"},
+                              timeout=120) or {}
         for l in (d.get("output") or "").splitlines():
+            if l.startswith("traceroute to"):
+                l = re.sub(r"\d+ hops max, \d+ byte packets", "30 hops max, 60 byte packets", l)
             self.p(l)
 
     def restart(self, v, k):
@@ -2479,47 +2742,122 @@ class PanShell(core.ShellBase):
 
     def show_resources(self, v, k):
         s = self._system()
-        la = s.get("cpu_load_avg") or []
-        self.p(f"top - {dt.datetime.now().strftime('%H:%M:%S')} up {s.get('uptime', '?')},  "
-               f"load average: {', '.join(str(x) for x in la)}")
-        self.p(f"%Cpu(s): {s.get('cpu_usage', '?')} us   ({s.get('cpu_count', '?')} CPU)")
-        self.p(f"Mem    : {s.get('mem_usage', '?')}% used    Swap: {s.get('swap_usage', '?')}% used")
+        la = list(s.get("cpu_load_avg") or []) + [0, 0, 0]
+        cpu = float(s.get("cpu_usage") or 0)
+        try:
+            total = int(self.backend.shell("sysctl -n hw.physmem", 20).strip()) / 1048576
+        except (core.ApiError, ValueError):
+            total = 0.0
+        used = total * float(s.get("mem_usage") or 0) / 100
+        ps = self._ps()
+        self.p(f"top - {self._fw_date('%H:%M:%S')} up {pan_uptime(s.get('uptime'))},  1 user,  "
+               f"load average: {float(la[0]):.2f}, {float(la[1]):.2f}, {float(la[2]):.2f}")
+        self.p(f"Tasks: {len(ps):>3} total,   1 running, {max(len(ps) - 1, 0):>3} sleeping,   "
+               f"0 stopped,   0 zombie")
+        self.p(f"%Cpu(s): {cpu:4.1f} us,  0.0 sy,  0.0 ni, {100 - cpu:4.1f} id,  0.0 wa,  0.0 hi,  "
+               f"0.0 si,  0.0 st")
+        self.p(f"MiB Mem : {total:8.1f} total, {total - used:8.1f} free, {used:8.1f} used, "
+               f"{0:8.1f} buff/cache")
+        self.p(f"MiB Swap: {0:8.1f} total, {0:8.1f} free, {0:8.1f} used. {total - used:8.1f} avail Mem")
         self.p("")
-        self.show_services(v, k)
+        self.p(f"{'PID':>7} {'USER':<9}{'PR':>3}{'NI':>4}{'VIRT':>9}{'RES':>8}{'SHR':>7} S  %CPU  %MEM"
+               f"     TIME+ COMMAND")
+        for p in ps[:20]:
+            mem = 100 * p["rss"] / 1048576 / total if total else 0
+            self.p(f"{p['pid']:>7} {p['user'][:8]:<9}{20:>3}{0:>4}{p['vsz']:>9}{p['rss'] // 1024:>8}"
+                   f"{0:>7} {'R' if p['cpu'] else 'S'} {p['cpu']:5.1f} {mem:5.1f} {p['time']:>9} "
+                   f"{p['comm']}")
+
+    def _ps(self):
+        try:
+            out = self.backend.shell("ps -axo pid,user,vsz,rss,pcpu,time,comm", 30)
+        except core.ApiError:
+            return []
+        rows = []
+        for l in out.splitlines()[1:]:
+            f = l.split(None, 6)
+            if len(f) < 7 or not f[0].isdigit():
+                continue
+            try:
+                rows.append({"pid": int(f[0]), "user": f[1], "vsz": int(f[2]),
+                             "rss": int(f[3]) * 1024, "cpu": float(f[4]), "time": f[5],
+                             "comm": f[6]})
+            except ValueError:
+                continue
+        return sorted(rows, key=lambda r: -r["cpu"])
 
     def show_services(self, v, k):
-        self.p(f"{'Service':<22}{'Enabled':<9}{'Status':<9}Description")
-        for svc in self.backend.get("status/services") or []:
-            self.p(f"{svc.get('name', '')[:21]:<22}{'yes' if svc.get('enabled') else 'no':<9}"
-                   f"{'running' if svc.get('status') else 'stopped':<9}{svc.get('description', '')}")
+        svcs = {x.get("name"): x for x in self.backend.get("status/services") or []}
+
+        def on(name):
+            x = svcs.get(name)
+            return "Enabled" if x and x.get("enabled") and x.get("status") else "Disabled"
+        self.p("HTTP              : Disabled")
+        self.p("HTTPS             : Enabled")
+        self.p("Telnet            : Disabled")
+        self.p(f"SSH               : {on('sshd')}")
+        self.p("Ping              : Enabled")
+        self.p(f"SNMP              : {on('bsnmpd')}")
 
     def show_env(self, v, k):
         s = self._system()
         t = s.get("temp_c")
-        self.p("----------Thermal----------")
-        self.p(f"  CPU temperature: {f'{t} C' if t is not None else 'no sensor reported'}")
+        self.p("-" * 31 + "Thermal" + "-" * 31)
+        self.p(f"{'Slot':<6}{'Description':<31}{'Alarm':<7}{'Degrees C':>9}  {'Min C':>5}  {'Max C':>5}")
+        self.p(f"{'----':<6}{'-' * 29:<31}{'-----':<7}{'-' * 9}  {'-' * 5}  {'-' * 5}")
+        if t is not None:
+            self.p(f"{'1':>4}  {'Temperature @ CPU':<31}{'False':<7}{float(t):>9.1f}  {5.0:>5.1f}  "
+                   f"{85.0:>5.1f}")
 
     def show_disk(self, v, k):
-        s = self._system()
-        self.p(f"Filesystem   Use%")
-        self.p(f"/            {s.get('disk_usage', '?')}%")
+        self.p(f"{'Filesystem':<16}{'Size':>5}{'Used':>6}{'Avail':>6}{'Use%':>5} Mounted on")
+        try:
+            out = self.backend.shell("df -h", 30)
+        except core.ApiError:
+            s = self._system()
+            self.p(f"{'/dev/root':<16}{'-':>5}{'-':>6}{'-':>6}{str(s.get('disk_usage', '?')) + '%':>5} /")
+            return
+        for l in out.splitlines()[1:]:
+            f = l.split()
+            if len(f) >= 6 and not f[0].startswith(("devfs", "fdescfs", "procfs")):
+                self.p(f"{f[0][:15]:<16}{f[1]:>5}{f[2]:>6}{f[3]:>6}{f[4]:>5} {' '.join(f[5:])}")
 
     def show_arp(self, v, k):
         want = None if not v else v[0].lower()
         rows = self.backend.get("diagnostics/arp_table") or []
-        if want:
-            rows = [r for r in rows if (r.get("interface") or "").lower() == want]
-        self.p(f"total ARP entries in table : {len(rows)}")
+        names = self._ifnames()
+        for r in rows:
+            r["_if"] = names.get(r.get("interface"), r.get("interface") or "")
+        if want and want != "all":
+            rows = [r for r in rows if r["_if"].lower() == want]
+        self.p(f"{'maximum of entries supported :':<36}2500")
+        self.p(f"{'default timeout:':<36}1200 seconds")
+        self.p(f"{'total ARP entries in table :':<36}{len(rows)}")
+        self.p(f"{'total ARP entries shown :':<36}{len(rows)}")
+        self.p("status: s - static, c - complete, e - expiring, i - incomplete")
         self.p("")
-        self.p("status: s - static, c - complete")
-        self.p("")
-        self.p(f"{'interface':<16}{'ip address':<18}{'hw address':<20}{'status':<8}ttl")
-        self.p("-" * 70)
+        self.p(f"{'interface':<18}{'ip address':<16}{'hw address':<18}{'port':<19}{'status':<9}ttl")
+        self.p("-" * 80)
         for e in rows:
             m = re.search(r"(\d+) seconds", e.get("expires") or "")
             st = "s" if e.get("permanent") else "c"
-            self.p(f"{(e.get('interface') or '')[:15]:<16}{e.get('ip_address', ''):<18}"
-                   f"{e.get('mac_address', ''):<20}{st:<8}{m.group(1) if m else ''}")
+            port = self._hwif_of(e.get("interface"))
+            self.p(f"{e['_if'][:17]:<18}{e.get('ip_address', ''):<16}{e.get('mac_address', ''):<18}"
+                   f"{port[:18]:<19}{st:<9}{m.group(1) if m else ''}")
+
+    def _ifnames(self):
+        out = {}
+        for iid, it in self.live["interfaces"].items():
+            out[it["hwif"]] = it["name"]
+            out[it["name"]] = it["name"]
+            out[iid] = it["name"]
+        return out
+
+    def _hwif_of(self, x):
+        for iid, it in self.live["interfaces"].items():
+            if x in (iid, it["name"], it["hwif"]):
+                return it["hwif"]
+        return x or ""
 
     def show_ntp(self, v, k):
         try:
@@ -2527,20 +2865,19 @@ class PanShell(core.ShellBase):
             rows = [l for l in (d or {}).get("output", "").splitlines()
                     if l and not l.startswith(("=", "     remote"))]
         except core.ApiError:
-            rows = None
-        peer = next((r for r in rows or [] if r.startswith("*")), None)
-        self.p(f"NTP state:")
-        self.p(f"    NTP synched to {peer[1:].split()[0] if peer else 'LOCAL (not synchronized)'}")
+            rows = []
+        peer = next((r for r in rows if r.startswith("*")), None)
+        self.p("NTP state:")
+        self.p(f"    NTP synched to {peer[1:].split()[0] if peer else 'LOCAL'}")
         for t in (self.live["settings"].get("ntp") or []):
             addr = t["timeserver"]
-            row = next((r for r in rows or [] if r[1:].split()[0:1] == [addr]), None)
+            row = next((r for r in rows if r[1:].split()[0:1] == [addr]), None)
+            f = row[1:].split() if row else []
+            reach = f[6] if len(f) > 6 else "0"
             self.p(f"    NTP server: {addr}")
             self.p(f"        status: {'synched' if row and row.startswith('*') else 'available'}")
-        if rows:
-            self.p("")
-            self.p("    Peers seen by ntpd:")
-            for r in rows:
-                self.p("      " + r)
+            self.p("        authentication-type: none")
+            self.p(f"        reachable: {'no' if reach == '0' else 'yes'}")
 
     def _rule_names(self):
         names = {}
@@ -2566,24 +2903,71 @@ class PanShell(core.ShellBase):
 
     def show_log(self, v, k):
         kind = "traffic" if "traffic" in k else k[-1]
+        bar = "=" * 79
         if kind == "system":
-            for e in self.backend.get("status/logs/system", {"limit": 100}) or []:
-                self.p(e.get("text", ""))
+            self.p(f"{'Time':<20}{'Severity':<14}{'Subtype':<8} {'Object':<16} {'EventID':<20} "
+                   f"{'ID':<2} Description")
+            self.p(bar)
+            for e in reversed(self.backend.get("status/logs/system", {"limit": 100}) or []):
+                t, proc, msg = split_syslog(e.get("text", ""))
+                sub = "auth" if proc in ("sshd", "sshd-session", "php-fpm", "login", "sudo") else "general"
+                sev = "informational"
+                lv = re.match(r"(EMERG|ALERT|CRIT|ERROR|WARNING|NOTICE|INFO|DEBUG):?\s+", msg)
+                if lv:
+                    sev = {"EMERG": "critical", "ALERT": "critical", "CRIT": "critical",
+                           "ERROR": "high", "WARNING": "medium"}.get(lv.group(1), sev)
+                    msg = msg[lv.end():]
+                elif re.search(r"(?i)authentication failure|failed password|invalid user", msg):
+                    sev = "medium"
+                self.p(f"{t:<20}{sev:<14}{sub:<8} {'':<16} {sub:<20} {'0':<2} {proc}: {msg}")
             return
         filt = self._log_filter(v[0] if v else "")
         names = self._rule_names()
         ifn = {it["hwif"]: it["name"] for it in self.live["interfaces"].values()}
         rows = [x for x in reversed(core.firewall_log(self.backend, 2000))
                 if self._log_match(x, filt, names)]
-        self.p(f"{'Time':<16}{'Action':<8}{'From':<10}{'Proto':<7}{'Source':<23}"
-               f"{'Destination':<23}Rule")
-        self.p("-" * 110)
+        self.p(f"{'Time':<20}{'App':<16}{'From':<16}{'Src Port':<10}Source")
+        self.p(f"{'Rule':<20}{'Action':<16}{'To':<16}{'Dst Port':<10}Destination")
+        self.p(f"{'':<20}{'Src User':<16}{'Dst User':<26}End Reason")
+        self.p(bar)
         for x in rows[:100]:
-            src = f"{x['src']}:{x['sport']}" if x["sport"] else x["src"]
-            dst = f"{x['dst']}:{x['dport']}" if x["dport"] else x["dst"]
-            act = {"pass": "allow", "block": "deny"}.get(x["action"], x["action"])
-            self.p(f"{x['time']:<16}{act:<8}{ifn.get(x['hwif'], x['hwif'])[:9]:<10}{x['proto']:<7}"
-                   f"{src[:22]:<23}{dst[:22]:<23}{names.get(x['tracker'], x['tracker'])}")
+            deny = x["action"] != "pass"
+            act = "deny" if deny else "allow"
+            app = "not-applicable" if deny else pan_app(x["proto"], x["dport"])
+            frm = ifn.get(x["hwif"], x["hwif"])
+            to = self._zone_for_ip(x["dst"]) or frm
+            rule = str(names.get(x["tracker"], x["tracker"]))
+            self.p(f"{pan_time(x['time']):<20}{app[:15]:<16}{frm[:15]:<16}{x['sport'] or '0':<10}"
+                   f"{x['src']}")
+            self.p(f"{rule[:19]:<20}{act:<16}{to[:15]:<16}{x['dport'] or '0':<10}{x['dst']}")
+            self.p(f"{'':<20}{'':<16}{'':<26}{'policy-deny' if deny else 'n/a'}")
+            self.p("")
+
+    def _zone_for_ip(self, ip):
+        """The zone (pfSense interface) whose network holds ip, or the default-route zone."""
+        best = None
+        for it in self.live["interfaces"].values():
+            a = it["ipaddr"] if it["typev4"] == "static" else it.get("live_ip")
+            p = it["subnet"] if it["typev4"] == "static" else it.get("live_subnet")
+            try:
+                if a and p and core.contains(ip, a, p) and (best is None or int(p) > best[0]):
+                    best = (int(p), it["name"])
+            except (ValueError, TypeError):
+                continue
+        if best:
+            return best[1]
+        for r in self.live["routes"]:
+            try:
+                if ipaddress.IPv4Address(ip) in ipaddress.IPv4Network(r["network"]):
+                    g = self.live["gateways"].get(r["gateway"], {})
+                    return self.live["interfaces"].get(g.get("interface"), {}).get("name")
+            except ValueError:
+                continue
+        for g in self.live["gateways"].values():
+            if g.get("default"):
+                return self.live["interfaces"].get(g.get("interface"), {}).get("name")
+        wan = self.live["interfaces"].get("wan")
+        return wan["name"] if wan else None
 
     def _log_filter(self, text):
         """The PAN-OS log query fields that map onto pfSense filter log entries."""
@@ -2602,8 +2986,7 @@ class PanShell(core.ShellBase):
                     val = {"allow": "pass", "deny": "block", "drop": "block"}.get(val.lower(), val.lower())
                 out[w] = val
             else:
-                raise CliError("Invalid syntax. Fields: src in IP | dst in IP | sport equal N | "
-                               "dport equal N | action equal allow|deny | rule equal NAME")
+                raise CliError("Invalid syntax.")
         return out
 
     @staticmethod
@@ -2634,25 +3017,47 @@ class PanShell(core.ShellBase):
             elif t[i] == "destination" and i + 1 < len(t):
                 dst, i = t[i + 1], i + 2
             else:
-                raise CliError("Use: clear session all filter source IP [destination IP]")
+                raise CliError("Invalid syntax.")
         if not src and not dst:
-            raise CliError("Use: clear session all filter source IP [destination IP]")
+            raise CliError("Invalid syntax.")
         n = core.kill_states(self.backend, src, dst)
-        self.p(f"{n} sessions cleared")
+        self.p(f"Number of sessions that match filter: {n}")
 
     def show_sessions(self, v, k):
-        ifn = {it["hwif"]: it["name"] for it in self.live["interfaces"].values()}
         rows = self.backend.get("firewall/states", {"limit": 200}) or []
-        self.p(f"{'ID':<7}{'Proto':<10}{'Zone':<10}{'Dir':<5}{'Source':<24}{'Destination':<24}"
-               f"{'State':<24}{'Age':<10}Bytes")
-        self.p("-" * 120)
+        bar = "-" * 80
+        self.p(bar)
+        self.p(f"{'ID':<13}{'Application':<15}{'State':<8}{'Type':<5}{'Flag':<6}"
+               f"Src[Sport]/Zone/Proto (translated IP[Port])")
+        self.p(f"{'Vsys':<47}Dst[Dport]/Zone (translated IP[Port])")
+        self.p(bar)
         for s in rows:
-            self.p(f"{s.get('id', ''):<7}{(s.get('protocol') or '')[:9]:<10}"
-                   f"{ifn.get(s.get('interface'), s.get('interface') or '')[:9]:<10}"
-                   f"{(s.get('direction') or '')[:4]:<5}{(s.get('source') or '')[:23]:<24}"
-                   f"{(s.get('destination') or '')[:23]:<24}{(s.get('state') or '')[:23]:<24}"
-                   f"{s.get('age', ''):<10}{s.get('bytes_total', '')}")
-        self.p(f"Total sessions shown: {len(rows)} (up to 200)")
+            f = self._flow(s)
+            self.p(f"{s.get('id', ''):<13}{f['app'][:14]:<15}{'ACTIVE':<8}{'FLOW':<5}{'':<6}"
+                   f"{f['src']}[{f['sport']}]/{f['szone']}/{f['proto']}  "
+                   f"({f['src']}[{f['sport']}])")
+            self.p(f"{'vsys1':<47}{f['dst']}[{f['dport']}]/{f['dzone']}  "
+                   f"({f['dst']}[{f['dport']}])")
+
+    def _flow(self, s):
+        def split(x):
+            x = (x or "").split(" ")[0]
+            m6 = re.fullmatch(r"(.+)\[(\d+)\]", x)        # IPv6: addr[port]
+            if m6:
+                return m6.group(1), m6.group(2)
+            a, _, p = x.rpartition(":")
+            return (a, p) if a and p.isdigit() and a.count(":") == 0 else (x, "0")
+        src, sport = split(s.get("source"))
+        dst, dport = split(s.get("destination"))
+        proto = (s.get("protocol") or "").lower()
+        names = self._ifnames()
+        szone = names.get(s.get("interface"), s.get("interface") or "")
+        if (s.get("direction") or "") == "out":
+            szone = self._zone_for_ip(src) or szone
+        return {"src": src, "sport": sport, "dst": dst, "dport": dport,
+                "proto": {"tcp": "6", "udp": "17", "icmp": "1"}.get(proto, proto),
+                "app": pan_app(proto, dport), "szone": szone,
+                "dzone": self._zone_for_ip(dst) or szone}
 
     # -- objects (staged) ---------------------------------------------------
     def set_address(self, v, k):
@@ -2729,26 +3134,42 @@ class PanShell(core.ShellBase):
     def show_nat(self, v, k):
         self.refresh()
         m = pan_model(self.live)
-        if not m["nat"]:
-            self.p("No NAT rules are managed by panos-pfsense on this firewall.")
-        for i, r in enumerate(m["nat"], 1):
-            self.p(f'"{r["name"]}; index: {i}" {{')
-            self.p(f"        nat-type ipv4;")
-            self.p(f"        from {_member(r['from'])};")
-            self.p(f"        source {_member(r['source'])};")
-            self.p(f"        to {r['to']};")
-            self.p(f"        destination {_member(r['destination'])};")
-            self.p(f"        service {r['service']};")
+        i = 0
+        for r in m["nat"]:
+            i += 1
+            body = [("nat-type", "ipv4"), ("from", _member(r["from"])),
+                    ("source", _member(r["source"])), ("to", r["to"]), ("to-interface", " "),
+                    ("destination", _member(r["destination"])), ("service", f"0:{r['service']}")]
             if r["src_xlate"]:
-                self.p(f"        translate-to \"{NatAttrs.text('source-translation', r['src_xlate'])}\";")
+                body.append(("translate-to",
+                             f'"src: {NatAttrs.text("source-translation", r["src_xlate"])}"'))
             if r["dst_xlate"]:
-                self.p(f"        translate-to \"{NatAttrs.text('destination-translation', r['dst_xlate'])}\";")
-            self.p("}")
-        pf = len((self.live.get("objects") or {}).get("port_forward") or [])
-        ob = len((self.live.get("objects") or {}).get("outbound_nat") or [])
-        mode = ((self.live["settings"].get("natmode") or {}).get("mode"))
-        self.p(f"# pfSense has {pf} port forward(s) and {ob} outbound mapping(s) in all; "
-               f"outbound NAT mode is {mode}.")
+                body.append(("translate-to",
+                             f'"dst: {NatAttrs.text("destination-translation", r["dst_xlate"])}"'))
+            body.append(("terminal", "no"))
+            self._print_nat(r["name"], i, body)
+        for r in (self.live.get("objects") or {}).get("port_forward") or []:
+            if (r.get("descr") or "").startswith("[pan-"):
+                continue
+            i += 1
+            zone = self.live["interfaces"].get(r.get("interface") or "", {}).get("name") \
+                or r.get("interface") or "any"
+            port = r.get("destination_port") or "any"
+            body = [("nat-type", "ipv4"), ("from", "any"), ("source", self._pan_addr(r.get("source"))),
+                    ("to", zone), ("to-interface", " "),
+                    ("destination", self._pan_addr(r.get("destination"))),
+                    ("service", f"0:{r.get('protocol') or 'any'}/any/{port}"),
+                    ("translate-to", f'"dst: {r.get("target")}' +
+                     (f':{r.get("local_port")}' if r.get("local_port") else "") + '"'),
+                    ("terminal", "no")]
+            self._print_nat(r.get("descr") or f"port-forward-{i}", i, body)
+
+    def _print_nat(self, name, idx, body):
+        self.p(f'"{name}; index: {idx}" {{')
+        for key, val in body:
+            self.p(f"        {key} {val};")
+        self.p("}")
+        self.p("")
 
     # -- DNS proxy / DHCP ---------------------------------------------------
     def set_dns_entry(self, v, k):
@@ -2840,78 +3261,261 @@ class PanShell(core.ShellBase):
     # -- more op commands ---------------------------------------------------
     def clear_session(self, v, k):
         if "all" in k:
-            if not self.ask(f"Clear all sessions? This drops every connection through "
-                            f"{self.host}, maybe yours too. (y or n) ", default="n"):
+            if not self.ask("Clear all sessions? (y or n) ", default="n"):
                 return
-            n = core.kill_states(self.backend)
-            self.p(f"{n} sessions cleared")
+            core.kill_states(self.backend)
             return
         rows = self.backend.get("firewall/states") or []
         st = next((x for x in rows if str(x.get("id")) == v[0]), None)
         if st is None:
-            raise CliError(f"Session {v[0]} is not in the table.")
-        src = (st.get("source") or "").rsplit(":", 1)[0].split("[")[0]
-        dst = (st.get("destination") or "").rsplit(":", 1)[0].split("[")[0]
-        n = core.kill_states(self.backend, src, dst)
-        self.p(f"{n} session(s) between {src} and {dst} cleared")
+            raise CliError(f"Session {v[0]} is not valid")
+        f = self._flow(st)
+        core.kill_states(self.backend, f["src"], f["dst"])
+        self.p(f"session {v[0]} cleared")
 
     def show_session_info(self, v, k):
         d = self.backend.get("firewall/states/size") or {}
-        self.p(f"Number of sessions supported:     {d.get('maximumstates', '?')}")
-        self.p(f"Number of active sessions:        {d.get('currentstates', '?')}")
-        mx, cur = d.get("maximumstates"), d.get("currentstates")
-        if mx and cur is not None:
-            self.p(f"Session table utilization:        {round(100 * cur / mx)}%")
+        rows = self.backend.get("firewall/states", {"limit": 5000}) or []
+        by = {}
+        for s in rows:
+            p = (s.get("protocol") or "").lower()
+            by[p] = by.get(p, 0) + 1
+        mx, cur = d.get("maximumstates"), d.get("currentstates", len(rows))
+        bar = "-" * 80
+
+        def row(a, b):
+            self.p(f"{a:<49}{b}")
+        row("target-dp:", "*.dp0")
+        self.p(bar)
+        row("Number of sessions supported:", mx or "unknown")
+        row("Number of allocated sessions:", cur)
+        row("Number of active TCP sessions:", by.get("tcp", 0))
+        row("Number of active UDP sessions:", by.get("udp", 0))
+        row("Number of active ICMP sessions:", by.get("icmp", 0))
+        row("Number of active GTPc sessions:", 0)
+        row("Number of active GTPu sessions:", 0)
+        row("Number of pending GTPu sessions:", 0)
+        row("Number of active BCAST sessions:", 0)
+        row("Number of active MCAST sessions:", 0)
+        row("Number of active predict sessions:", 0)
+        row("Number of active SCTP sessions:", by.get("sctp", 0))
+        row("Number of active SCTP associations:", 0)
+        row("Session table utilization:", f"{round(100 * cur / mx) if mx else 0}%")
+        self.p(bar)
 
     def show_session_id(self, v, k):
         rows = self.backend.get("firewall/states") or []
         s = next((x for x in rows if str(x.get("id")) == v[0]), None)
         if not s:
-            raise CliError(f"Session {v[0]} is not in the table.")
-        for key, val in s.items():
-            self.p(f"        {key:<22}: {val}")
+            raise CliError(f"Session {v[0]} is not valid")
+        f = self._flow(s)
+        self.p("")
+        self.p(f"Session {v[0]:>14}")
+        for title, a, b, ap, bp, z in (("c2s flow", f["src"], f["dst"], f["sport"], f["dport"], f["szone"]),
+                                       ("s2c flow", f["dst"], f["src"], f["dport"], f["sport"], f["dzone"])):
+            self.p("")
+            self.p(f"        {title}:")
+            self.p(f"                source:      {a} [{z}]")
+            self.p(f"                dst:         {b}")
+            self.p(f"                proto:       {f['proto']}")
+            self.p(f"                sport:       {ap:<16}dport:      {bp}")
+            self.p(f"                state:       {'ACTIVE':<16}type:       FLOW")
+            self.p("                src user:    unknown")
+            self.p("                dst user:    unknown")
+        self.p("")
+        hw = self._hwif_of(s.get("interface"))
+        out_if = next((it["hwif"] for it in self.live["interfaces"].values()
+                       if it["name"] == f["dzone"]), hw)
+        for a, b in (("start time", pan_start(s.get("age"))),
+                     ("timeout", f"{age_secs(s.get('age')) + age_secs(s.get('expires_in'))} sec"),
+                     ("time to live", f"{age_secs(s.get('expires_in'))} sec"),
+                     ("total byte count(c2s)", s.get("bytes_out", s.get("bytes_total", 0))),
+                     ("total byte count(s2c)", s.get("bytes_in", 0)),
+                     ("layer7 packet count(c2s)", s.get("packets_out", 0)),
+                     ("layer7 packet count(s2c)", s.get("packets_in", 0)),
+                     ("vsys", "vsys1"), ("application", f["app"]),
+                     ("session to be logged at end", "True"),
+                     ("session in session ager", "True"),
+                     ("session updated by HA peer", "False"),
+                     ("layer7 processing", "enabled"),
+                     ("URL filtering enabled", "False"),
+                     ("session via syn-cookies", "False"),
+                     ("session terminated on host", "False"),
+                     ("session traverses tunnel", "False"),
+                     ("captive portal session", "False"),
+                     ("ingress interface", hw), ("egress interface", out_if),
+                     ("session QoS rule", "N/A (class 4)"),
+                     ("end-reason", "unknown")):
+            self.p(f"        {a:<37}: {b}")
 
     def show_counter(self, v, k):
         d = self.backend.post("diagnostics/command_prompt", {"command": "pfctl -si"}, timeout=30) or {}
+        pf = {}
         for l in (d.get("output") or "").splitlines():
-            self.p(l)
+            m = re.match(r"\s+([a-z][a-z -]+?)\s{2,}(\d+)", l)
+            if m:
+                pf[m.group(1).strip()] = int(m.group(2))
+        denied = 0
+        try:
+            labels = {}
+            counts = core.rule_counters(self.backend, labels)
+            block = {str(r.get("tracker")) for r in self.live["rules"] if r.get("type") != "pass"}
+            block |= {t for t, lb in labels.items() if lb.lower().startswith(("default deny", "block "))}
+            denied = sum(n for t, n in counts.items() if t in block)
+        except core.ApiError:
+            pass
+        rows = [("pkt_recv", pf.get("searches", 0), "info", "packet", "pktproc", "Packets received"),
+                ("session_allocated", pf.get("inserts", 0), "info", "session", "resource",
+                 "Sessions allocated"),
+                ("session_freed", pf.get("removals", 0), "info", "session", "resource", "Sessions freed"),
+                ("session_installed", pf.get("current entries", 0), "info", "session", "resource",
+                 "Sessions installed"),
+                ("flow_policy_deny", denied, "drop", "flow", "session",
+                 "Session setup: denied by policy"),
+                ("flow_ipfrag_recv", pf.get("fragment", 0), "info", "flow", "ipfrag",
+                 "IP fragments received"),
+                ("flow_rcv_err", pf.get("short", 0) + pf.get("bad-offset", 0), "drop", "flow", "parse",
+                 "Packets dropped: flow stage receive error"),
+                ("flow_tcp_non_syn_drop", pf.get("state-mismatch", 0), "drop", "flow", "session",
+                 "Packets dropped: non-SYN TCP without session match"),
+                ("flow_session_setup_limit", pf.get("state-limit", 0) + pf.get("src-limit", 0), "drop",
+                 "flow", "session", "Session setup: limit reached"),
+                ("flow_l4_cksm_err", pf.get("proto-cksum", 0), "drop", "flow", "parse",
+                 "Packets dropped: TCP/UDP checksum error"),
+                ("flow_alloc_fail", pf.get("memory", 0), "drop", "flow", "resource",
+                 "Session setup: failed to allocate memory")]
+        rows = [r for r in rows if r[1]]
+        self.p("")
+        self.p("Global counters:")
+        self.p("Elapsed time since last sampling: 0.000 seconds")
+        self.p("")
+        self.p(f"{'name':<38}{'value':>10}{'rate':>9} {'severity':<9} {'category':<9} {'aspect':<9} "
+               f"description")
+        self.p("-" * 80)
+        for name, val, sev, cat, asp, desc in rows:
+            self.p(f"{name:<38}{val:>10}{0:>9} {sev:<9} {cat:<9} {asp:<9} {desc}")
+        self.p(f"Total counters shown: {len(rows)}")
+        self.p("-" * 80)
 
     def show_dhcp_lease(self, v, k):
         rows = self.backend.get("status/dhcp_server/leases") or []
-        self.p(f"{'ip':<17}{'mac':<20}{'hostname':<20}{'state':<16}expiration")
+        m = pan_model(self.live)
+        groups = {}
         for r in rows:
-            self.p(f"{r.get('ip', ''):<17}{r.get('mac', ''):<20}{(r.get('hostname') or '')[:19]:<20}"
-                   f"{(r.get('online_status') or '')[:15]:<16}{r.get('ends', '')}")
+            name = self._zone_for_ip(r.get("ip") or "") or "unknown"
+            groups.setdefault(name, []).append(r)
+        for name, lst in groups.items():
+            self.p(f'interface: "{name}"')
+            d = m["dhcp"].get(zone_of(m, name)) or {}
+            try:
+                size = (int(ipaddress.IPv4Address(d["range_to"]))
+                        - int(ipaddress.IPv4Address(d["range_from"])) + 1)
+                self.p(f"Allocated IPs: {len(lst)}, Total number of IPs in pool: {size}. "
+                       f"{100 * len(lst) / size:.4f}% used")
+            except (KeyError, ValueError, TypeError):
+                pass
+            self.p(f"  {'ip':<18}{'mac':<20}{'hostname':<22}lease")
+            for r in lst:
+                self.p(f"  {r.get('ip', ''):<18}{r.get('mac', ''):<20}{(r.get('hostname') or '')[:21]:<22}"
+                       f"{pan_lease(r.get('ends'))}")
 
     def show_ha(self, v, k):
         d = self.backend.get("status/carp") or {}
+        if not d.get("enable"):
+            self.p("HA not enabled")
+            return
         self.p("Group 1:")
-        self.p(f"  Mode: {'Active-Passive (CARP)' if d.get('enable') else 'not configured'}")
-        self.p(f"  Local Information:")
-        self.p(f"    State: {'maintenance' if d.get('maintenance_mode') else ('active' if d.get('enable') else 'standalone')}")
+        self.p("  Mode: Active-Passive")
+        self.p("  Local Information:")
+        self.p("    Version: 1")
+        self.p(f"    State: {'suspended' if d.get('maintenance_mode') else 'active'}")
 
     def show_vpn(self, v, k):
-        path = "status/ipsec/child_sas" if k[-1] in ("ipsec-sa", "flow") else "status/ipsec/sas"
-        rows = self.backend.get(path) or []
+        child = k[-1] in ("ipsec-sa", "flow")
+        rows = self.backend.get("status/ipsec/child_sas" if child else "status/ipsec/sas") or []
         if not rows:
-            self.p("No IPsec security associations.")
-        for r in rows:
-            self.p(", ".join(f"{a}={b}" for a, b in r.items() if not isinstance(b, (list, dict))))
+            if child:
+                self.p("No IPSec SA found.")
+            else:
+                self.p("There is no IKEv1 phase-1 SA found.")
+                self.p("")
+                self.p("There is no IKEv2 SA found.")
+            return
+        if child:
+            self.p(f"{'GwID/client IP':<16}{'TnID':<6}{'Peer-Address':<22}{'Tunnel(Gateway)':<30}"
+                   f"{'Algorithm':<22}{'SPI(in)':<10}{'SPI(out)':<10}life(Sec/KB)")
+            self.p("-" * 130)
+            for i, r in enumerate(rows, 1):
+                self.p(f"{i:<16}{i:<6}{str(r.get('remote-host') or r.get('remote_host') or ''):<22}"
+                       f"{str(r.get('name') or r.get('con_id') or ''):<30}"
+                       f"{str(r.get('encr-alg') or ''):<22}{str(r.get('spi-in') or ''):<10}"
+                       f"{str(r.get('spi-out') or ''):<10}{r.get('life-time', '')}")
+            return
+        self.p("IKEv2 SAs")
+        self.p(f"{'Gateway ID':<16}{'Peer-Address':<23}{'Gateway Name':<23}{'Role':<5}{'SN':<9}"
+               f"{'Algorithm':<22}{'Established':<16}{'Expiration':<16}ST")
+        self.p(f"{'----------':<16}{'------------':<23}{'------------':<23}{'----':<5}{'--':<9}"
+               f"{'---------':<22}{'-----------':<16}{'----------':<16}--")
+        for i, r in enumerate(rows, 1):
+            self.p(f"{i:<16}{str(r.get('remote-host') or r.get('remote_host') or ''):<23}"
+                   f"{str(r.get('con_id') or r.get('name') or ''):<23}"
+                   f"{'Init' if r.get('initiator') else 'Resp':<5}{i:<9}"
+                   f"{str(r.get('encr-alg') or ''):<22}{str(r.get('established') or ''):<16}"
+                   f"{str(r.get('rekey-time') or ''):<16}{str(r.get('state') or '')[:12]}")
 
     def show_log_config(self, v, k):
-        for r in self.backend.get("diagnostics/config_history/revisions") or []:
-            t = dt.datetime.fromtimestamp(int(r.get("time") or 0)).strftime("%Y/%m/%d %H:%M:%S")
-            self.p(f"{t}  {(r.get('description') or '').strip()}")
+        self.p(f"{'Time':<20}{'Administrator':<14}{'Host':<16}{'Command':<9}{'Result':<11}Path")
+        self.p("=" * 79)
+        revs = self.backend.get("diagnostics/config_history/revisions") or []
+        tz = fw_timezone(self.backend)
+        for r in sorted(revs, key=lambda r: -int(r.get("time") or 0)):
+            t = dt.datetime.fromtimestamp(int(r.get("time") or 0), tz).strftime("%Y/%m/%d %H:%M:%S")
+            d = (r.get("description") or "").strip()
+            who, _, what = d.partition(": ")
+            user, _, host = who.partition("@")
+            if not what:
+                user, host, what = "admin", "", d
+            host = re.sub(r"\s*\(.*\)$", "", host)
+            self.p(f"{t:<20}{user[:13]:<14}{host[:15]:<16}{'edit':<9}{'Succeeded':<11}{what.strip()}")
 
     def show_mac(self, v, k):
-        self.p(f"{'mac':<20}{'ip':<18}interface")
-        for e in self.backend.get("diagnostics/arp_table") or []:
-            self.p(f"{e.get('mac_address', ''):<20}{e.get('ip_address', ''):<18}{e.get('interface', '')}")
+        rows = self.backend.get("diagnostics/arp_table") or []
+        names = self._ifnames()
+        self.p(f"{'maximum of entries supported :':<36}2048")
+        self.p(f"{'default timeout:':<36}1800 seconds")
+        self.p(f"{'total MAC entries in table :':<36}{len(rows)}")
+        self.p(f"{'total MAC entries shown :':<36}{len(rows)}")
+        self.p("status: s - static, c - complete, i - incomplete")
+        self.p("")
+        self.p(f"{'vlan':<20}{'hw address':<20}{'interface':<20}{'status':<8}ttl")
+        self.p("-" * 80)
+        for e in rows:
+            m = re.search(r"(\d+) seconds", e.get("expires") or "")
+            hw = self._hwif_of(e.get("interface"))
+            vlan = hw.split(".")[1] if "." in hw else "untagged"
+            self.p(f"{names.get(e.get('interface'), '')[:8] + '/' + vlan:<20}"
+                   f"{e.get('mac_address', ''):<20}{hw[:19]:<20}"
+                   f"{'s' if e.get('permanent') else 'c':<8}{m.group(1) if m else ''}")
 
     def show_neighbor(self, v, k):
         d = self.backend.post("diagnostics/command_prompt", {"command": "ndp -an"}, timeout=30) or {}
-        for l in (d.get("output") or "").splitlines():
-            self.p(l)
+        rows = []
+        for l in (d.get("output") or "").splitlines()[1:]:
+            f = l.split()
+            if len(f) >= 4:
+                rows.append(f)
+        names = self._ifnames()
+        self.p(f"{'total ND entries in table :':<36}{len(rows)}")
+        self.p(f"{'total ND entries shown :':<36}{len(rows)}")
+        self.p("status: s - static, c - complete, e - expiring, i - incomplete")
+        self.p("")
+        self.p(f"{'interface':<18}{'ip address':<38}{'hw address':<18}{'status':<9}ttl")
+        self.p("-" * 90)
+        for f in rows:
+            ttl = re.sub(r"\D", "", f[3]) if f[3] != "permanent" else ""
+            st = "s" if f[3] == "permanent" else ("i" if f[1] == "(incomplete)" else "c")
+            self.p(f"{names.get(f[2], f[2])[:17]:<18}{f[0].split('%')[0][:37]:<38}{f[1][:17]:<18}"
+                   f"{st:<9}{ttl}")
 
     def netstat(self, v, k):
         cmd = "netstat -rn -f inet" if "route" in k else "netstat -an -f inet"
@@ -2928,43 +3532,60 @@ class PanShell(core.ShellBase):
         self.running = False
 
     def show_software(self, v, k):
-        self.p(f"Version         Size  Released  Downloaded  Currently Installed")
-        self.p(f"pfSense {self.live['version']:<10}                          yes")
-        self.p("Update pfSense from System > Update in the GUI.")
+        self.p(f"{'Version':<16}{'Size':>6}  {'Released':<12}{'Downloaded':<12}Currently Installed")
+        self.p("-" * 80)
+        self.p(f"{self.live['version']:<16}{'':>6}  {'':<12}{'yes':<12}yes")
 
     def show_opmode(self, v, k):
         self.p("normal")
 
     def show_routing_summary(self, v, k):
         self.refresh()
-        m = pan_model(self.live)
-        conn = sum(1 for it in m["interfaces"].values() if it["enable"] and
-                   (it["ipaddr"] if it["typev4"] == "static" else it.get("live_ip")))
-        self.p("VIRTUAL ROUTER: default")
-        self.p(f"  route table:")
-        self.p(f"    total routes: {conn + len(m['routes'])}")
-        self.p(f"    connected: {conn}")
-        self.p(f"    static: {len(m['routes'])}")
-        self.p(f"    bgp/ospf/rip: 0 (not managed here)")
+        rows = self._route_rows(pan_model(self.live))
+        by = {}
+        for r in rows:
+            by[r[3]] = by.get(r[3], 0) + 1
+        self.p("VIRTUAL ROUTER: default (id 1)")
+        self.p("  ==========")
+        self.p("  Route Table:")
+        self.p(f"    All Routes:                {len(rows)}")
+        self.p(f"    Active Routes:             {len(rows)}")
+        self.p("  Route Table (by protocol):")
+        self.p(f"    connect:                   {by.get('A C', 0)}")
+        self.p(f"    host:                      {by.get('A H', 0)}")
+        self.p(f"    static:                    {by.get('A S', 0)}")
+        for proto in ("rip", "ospf", "ospfv3", "bgp"):
+            self.p(f"    {proto + ':':<27}0")
 
     def show_dns_proxy(self, v, k):
         self.refresh()
         m = pan_model(self.live)
-        self.p(f"{'proxy':<14}{'entry':<16}{'domain':<34}address")
-        for (proxy, entry), x in sorted(m["dns"].items()):
-            self.p(f"{proxy[:13]:<14}{entry[:15]:<16}{x['domain'][:33]:<34}{' '.join(x['address'])}")
-        other = [x for x in (self.live.get("objects") or {}).get("host_override") or []
-                 if not (x.get("descr") or "").startswith("[pan-dns ")]
-        if other:
-            self.p(f"# {len(other)} DNS Resolver host override(s) made in the pfSense GUI are not shown.")
+        rows = [(proxy, entry, x["domain"], x["address"]) for (proxy, entry), x in sorted(m["dns"].items())]
+        for x in (self.live.get("objects") or {}).get("host_override") or []:
+            if (x.get("descr") or "").startswith("[pan-dns "):
+                continue
+            ips = x.get("ip") or []
+            rows.append(("default", x.get("host") or "",
+                         ".".join(y for y in (x.get("host"), x.get("domain")) if y),
+                         ips if isinstance(ips, list) else [ips]))
+        self.p(f"{'Proxy':<14}{'Entry':<16}{'Domain':<34}Address")
+        self.p("-" * 80)
+        for proxy, entry, dom, addrs in rows:
+            self.p(f"{proxy[:13]:<14}{entry[:15]:<16}{dom[:33]:<34}{' '.join(addrs)}")
 
     def show_dhcp_cfg(self, v, k):
         m = pan_model(self.live)
+        self.p(f"{'Interface':<34}{'GW':<17}{'DNS1':<17}{'DNS2':<17}{'DNS-Suffix':<17}Inherit source")
+        self.p("-" * 113)
+        dom = (self.live["settings"].get("hostname") or {}).get("domain") or ""
         for iid, d in m["dhcp"].items():
-            name = m["interfaces"].get(iid, {}).get("name", iid)
-            self.p(f"interface {name}: {'enabled' if d.get('enable') else 'disabled'}, "
-                   f"pool {d.get('range_from')}-{d.get('range_to')}, gateway {d.get('gateway') or 'interface address'}, "
-                   f"dns {' '.join(d.get('dnsserver') or []) or 'firewall'}, lease {(d.get('defaultleasetime') or 7200) // 60} min")
+            if not d.get("enable"):
+                continue
+            it = m["interfaces"].get(iid, {})
+            own = it.get("ipaddr") or "0.0.0.0"
+            dns = list(d.get("dnsserver") or [])
+            self.p(f"{it.get('name', iid):<34}{d.get('gateway') or own:<17}{(dns or [own])[0]:<17}"
+                   f"{dns[1] if len(dns) > 1 else '0.0.0.0':<17}{dom:<17}")
 
     def _ip_in(self, m, ip, spec, iface=None):
         """Does address spec (pfSense rule field) cover ip?"""
@@ -3021,11 +3642,13 @@ class PanShell(core.ShellBase):
         m = pan_model(self.live)
         iid = zone_of(m, o["from"])
         if iid is None:
-            raise CliError(f"{o['from']} is not a zone.")
+            raise CliError(f"{o['from']} is not a valid zone")
         proto = {"6": "tcp", "17": "udp", "1": "icmp"}.get(o.get("protocol", ""), o.get("protocol"))
         port = int(o["destination-port"]) if o.get("destination-port") else None
         src, dst = o["source"], o["destination"]
+        policy = self._policy_list()
         names = self._rule_names()
+        name = "interzone-default"
         for r in self.live["rules"]:
             if iid not in r["interface"] or r.get("disabled") or r.get("floating"):
                 continue
@@ -3038,15 +3661,16 @@ class PanShell(core.ShellBase):
                 continue
             if r.get("destination_port") and (port is None or not self._port_in(m, port, r["destination_port"])):
                 continue
-            name = names.get(str(r.get("tracker")), (r.get("descr") or "gui rule"))
-            act = {"pass": "allow", "block": "deny", "reject": "reset-both"}.get(r.get("type"), r.get("type"))
-            self.p(f'"{name}" {{')
-            self.p(f"        from {o['from']};  source {src};  destination {dst};")
-            self.p(f"        pfSense rule: {r.get('descr') or '(no description)'}")
-            self.p(f"        action {act};")
-            self.p("}")
-            return
-        self.p("No rule matched: pfSense blocks it by its default deny.")
+            mt = TAG_RE.match(r.get("descr") or "")
+            name = mt.group(1) if mt else (names.get(str(r.get("tracker"))) or r.get("descr")
+                                           or f"rule-{r.get('tracker')}")
+            break
+        for i, (n, body) in enumerate(policy, 1):
+            if n == name:
+                self._print_rule(n, i, body)
+                return
+        self._print_rule(name, len(policy), self._rule_body("any", "any", "any", "any",
+                                                            "0:any/any/any/any", "deny"))
 
     def test_fib(self, v, k):
         ip = v[0]
@@ -3057,16 +3681,37 @@ class PanShell(core.ShellBase):
             a = it["ipaddr"] if it["typev4"] == "static" else it.get("live_ip")
             p = it["subnet"] if it["typev4"] == "static" else it.get("live_subnet")
             if it["enable"] and a and p and core.contains(ip, a, p):
-                if best is None or p > best[0]:
-                    best = (p, f"interface {it['name']}, directly connected")
+                if best is None or int(p) > best[0]:
+                    best = (int(p), it["name"], a, None, "0")
         for r in m["routes"]:
             net = ipaddress.IPv4Network(r["network"])
             if ipaddress.IPv4Address(ip) in net and (best is None or net.prefixlen > best[0]):
                 g = m["gateways"].get(r["gateway"], {})
-                ifn = m["interfaces"].get(g.get("interface"), {}).get("name", "?")
-                best = (net.prefixlen, f"via {r['nexthop']} interface {ifn}, static route {r['name']}")
-        self.p(f"runtime route lookup: virtual-router default, destination {ip}")
-        self.p(f"  {best[1] if best else 'default gateway (pfSense system default route)'}")
+                it = m["interfaces"].get(g.get("interface"), {})
+                best = (net.prefixlen, it.get("name", "?"), it.get("ipaddr") or it.get("live_ip"),
+                        str(r["nexthop"]), "10")
+        if best is None:
+            for g in self.live["gateways"].values():
+                if g.get("default") and parse_ip(g.get("gateway") or ""):
+                    it = m["interfaces"].get(g.get("interface"), {})
+                    best = (0, it.get("name", "?"), it.get("ipaddr") or it.get("live_ip"),
+                            g["gateway"], "10")
+        bar = "-" * 80
+        self.p(bar)
+        self.p("runtime route lookup")
+        self.p(bar)
+        self.p("virtual-router:   default")
+        self.p(f"destination:      {ip}")
+        if best is None:
+            self.p("result:           no route")
+        else:
+            self.p("result:")
+            self.p(f"     interface   {best[1]}")
+            self.p(f"     source      {best[2] or 'N/A'}")
+            if best[3]:
+                self.p(f"     via         {best[3]}")
+            self.p(f"     metric      {best[4]}")
+        self.p(bar)
 
     def tech_support(self, v, k):
         for title, fn in (("show system info", self.show_sysinfo),
@@ -3135,10 +3780,11 @@ class PanShell(core.ShellBase):
             if lst and iid not in old_zones:
                 gui = [r for r in self.live["rules"] if iid in r["interface"] and not tag_of(r)
                        and not r.get("floating")]
-                if gui:
-                    warnings.append(f"Warning: {len(gui)} pfSense GUI rule(s) on zone "
-                                    f"{cand['interfaces'][iid]['name']} sit below "
-                                    f"interzone-default deny and no longer match.")
+                names = self._rule_names() if gui else {}
+                for r in gui:
+                    nm = names.get(str(r.get("tracker"))) or r.get("descr") or f"rule-{r.get('tracker')}"
+                    warnings.append(f"Warning: vsys1: Security Policy: Rule 'interzone-default' "
+                                    f"shadows rule '{nm}'.")
         if not actions:
             sys.stdout.write("...100%\n")
             ok = True
@@ -3198,10 +3844,26 @@ def main(argv=None):
     except core.ApiError as e:
         raise SystemExit(f"Could not read the firewall: {e}")
     core.audit(shell.tool, backend.label, "login")
-    print(f"panos-pfsense {VERSION}: PAN-OS-style CLI for pfSense "
-          f"({shell.host}, pfSense {shell.live['version']}, {backend.label})")
-    print("Zones are pfSense interfaces. Changes are applied by 'commit' in configure mode.")
+    path = os.path.join(core.STATE_DIR, "panos-last-login.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            seen = json.load(f)
+    except (OSError, ValueError):
+        seen = {}
+    if seen.get(backend.label):
+        print(f"Last login: {seen[backend.label]}")
+        print()
+    print("Number of failed attempts since last successful login: 0")
     print()
+    print()
+    seen[backend.label] = (dt.datetime.now().strftime("%a %b %d %H:%M:%S %Y")
+                           + f" from {socket.gethostname()}")
+    try:
+        os.makedirs(core.STATE_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(seen, f)
+    except OSError:
+        pass
     shell.loop()
 
 

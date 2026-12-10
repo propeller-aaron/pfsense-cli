@@ -34,17 +34,36 @@ python ios_pfsense.py --mock
 python panos_pfsense.py --mock
 ```
 
-On a firewall:
+On a firewall, put the connection settings in a `.env` file in the folder you run the
+scripts from (copy [.env.example](.env.example)):
 
 ```
-set PFSENSE_API_KEY=...            (Windows; export on Linux/macOS)
-python ios_pfsense.py --host 192.168.1.1 --insecure
+PFSENSE_HOST=192.168.1.1
+PFSENSE_KEY_FILE=~/.pfsense-cli/fw.key
+PFSENSE_INSECURE=yes
 ```
+
+then just run `python ios_pfsense.py` or `python panos_pfsense.py`. Or give everything on the
+command line:
+
+```
+python ios_pfsense.py --host 192.168.1.1 --key-file fw.key --insecure
+```
+
+Command-line options win over environment variables, which win over `.env`. The settings
+are `PFSENSE_HOST`, `PFSENSE_API_KEY` (or `PFSENSE_KEY_FILE`), `PFSENSE_CA_CERT`,
+`PFSENSE_INSECURE`, `PFSENSE_SSH` (`yes` or `USER@HOST`), `PFSENSE_SSH_PORT`,
+`PFSENSE_SSH_KEY` and `PFSENSE_SSH_OPTIONS` (separated by `;`). For several firewalls in
+one file, name each one (`PFSENSE_EDGE_HOST=...`, `PFSENSE_EDGE_KEY_FILE=...`) and pick it
+with `--profile edge`; anything a profile leaves out comes from the plain `PFSENSE_*`
+lines. `.env` is in `.gitignore`; keep it out of any repository.
 
 | Option | Meaning |
 |---|---|
-| `--host` | Firewall address |
-| `--key-file` | File holding your API key (default: `PFSENSE_API_KEY`, else a prompt) |
+| `--host` | Firewall address (default `PFSENSE_HOST`) |
+| `--key-file` | File holding your API key (default `PFSENSE_KEY_FILE`, `PFSENSE_API_KEY`, else a prompt) |
+| `--env-file FILE` | Read settings from this file instead of `.env` |
+| `--profile NAME` | Use the `PFSENSE_<NAME>_*` settings |
 | `--ca-cert` | Verify the firewall's HTTPS certificate with this file |
 | `--insecure` | Skip the certificate check (pfSense's default certificate is self-signed) |
 | `--mock`, `--mock-state FILE` | Use the lab firewall, optionally saved to a file between runs |

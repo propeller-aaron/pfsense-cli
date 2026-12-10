@@ -128,7 +128,8 @@ class IosTests(unittest.TestCase):
         out = s.run("ios_pfsense.py", [
             "en", "conf t", "ip route 10.50.0.0 255.255.0.0 192.168.20.5", "end",
             "sh ip route static", "exit"])
-        self.assertIn("S    10.50.0.0/16 [1/0] via 192.168.20.5, SERVERS", out)
+        self.assertIn("S        10.50.0.0/16 [1/0] via 192.168.20.5", out)
+        self.assertIn("Gateway of last resort is", out)
         s.run("ios_pfsense.py", ["en", "conf t", "no ip route 10.50.0.0 255.255.0.0", "end",
                                  "exit"])
         names = [g["name"] for g in db_of(s)["gateways"]]
@@ -161,9 +162,9 @@ class IosTests(unittest.TestCase):
         self.assertIn("%SEC-6-IPACCESSLOGP: list Allow_HTTPS_to_web_server permitted tcp "
                       "198.51.100.7(40000) -> 203.0.113.3(443), 1 packet", out)
         self.assertIn("denied tcp 198.51.100.66(51515) -> 203.0.113.3(22)", out)
-        self.assertIn("(192.168.10.50(50123))=>(192.168.20.40(443))", out)
+        self.assertIn("Session 00000000 (192.168.10.50:50123)=>(192.168.20.40:443) https SIS_OPEN", out)
+        self.assertIn("Extended IP access list pfSense_WAN", out)
         self.assertIn("matches)", out)
-        self.assertIn("% Cleared 1 session(s) between 192.168.10.50 and 192.168.20.40", out)
         self.assertEqual(db_of(s)["states"], [])
         self.assertEqual(set(db_of(s)["counters"].values()), {0})
 
@@ -172,7 +173,7 @@ class IosTests(unittest.TestCase):
         out = s.run("ios_pfsense.py", [
             "en", "conf t", "ip access-list extended SRV_IN", "deny ip host 192.168.10.50 any",
             "permit ip any any", "exit", "int LAN", "ip access-group SRV_IN in", "end", "exit"])
-        self.assertIn("Ended 1 open connection(s) that the new deny entries match.", out)
+        self.assertNotIn("Ended", out)        # IOS drops the connections without a message
         self.assertEqual(db_of(s)["states"], [])
 
 
@@ -199,7 +200,8 @@ class PanTests(unittest.TestCase):
         self.assertIn("100%", out)
         self.assertIn("Configuration committed successfully", out)
         self.assertIn('"ALLOW-SSH; index: 1"', out)
-        self.assertRegex(out, r"\s1  Commit    FIN    OK")
+        self.assertRegex(out, r"\s1\s+Commit\s+FIN\s+OK")
+        self.assertIn("Rule 'interzone-default' shadows rule 'Default allow LAN to any rule'", out)
         self.assertEqual(s.rules("lan")[:3], [
             "[pan ALLOW-SSH 1] to:SERVERS", "[pan ALLOW-WEB 1] to:SERVERS",
             "[pan-default interzone] interzone-default deny"])
@@ -226,7 +228,7 @@ class PanTests(unittest.TestCase):
             "exit", "show jobs all", "exit"])
         self.assertIn("Config loaded from version 1", out)
         self.assertIn("job 2: set address WEB01 ip-netmask 192.168.20.40", out)
-        self.assertIn("reverted (load config version 1)", out)
+        self.assertRegex(out, r"\s3\s+Commit\s+FIN\s+OK")
         db = db_of(s)
         self.assertEqual(db["hostname"]["hostname"], "edge-fw")
         self.assertFalse([a for a in db["aliases"] if a["name"] == "WEB01"])
@@ -254,7 +256,8 @@ class PanTests(unittest.TestCase):
         self.assertIn("zones are pfSense interfaces already", out)
         self.assertIn("Configuration committed successfully", out)
         self.assertIn('"WEB-IN; index: 1"', out)
-        self.assertIn("outbound NAT mode is hybrid", out)
+        self.assertIn('translate-to "src: ', out)
+        self.assertEqual(db_of(s)["natmode"]["mode"], "hybrid")
         self.assertIn("www.lab.test", out)
         db = db_of(s)
         names = {a["name"] for a in db["aliases"]}
@@ -272,11 +275,12 @@ class PanTests(unittest.TestCase):
             "clear session all filter source 192.168.10.50",
             "show user ip-user-mapping all",
             "exit"])
-        self.assertIn("198.51.100.66:51515", out)
-        self.assertIn("Allow HTTPS to web server", out)
-        self.assertIn("Invalid syntax. Fields:", out)
-        self.assertIn("192.168.10.50:50123", out)
-        self.assertIn("1 sessions cleared", out)
+        self.assertRegex(out, r"not-applicable\s+WAN\s+51515\s+198.51.100.66")
+        self.assertRegex(out, r"interzone-default\s+deny\s+WAN\s+22\s+203.0.113.3")
+        self.assertIn("Allow HTTPS to web", out)
+        self.assertIn("Invalid syntax.", out)
+        self.assertIn("192.168.10.50[50123]/LAN/6", out)
+        self.assertIn("Number of sessions that match filter: 1", out)
         self.assertIn("pfSense has no User-ID", out)
         self.assertEqual(db_of(s)["states"], [])
 
@@ -285,7 +289,7 @@ class PanTests(unittest.TestCase):
         out = s.run("panos_pfsense.py", [
             "configure", "set rulebase security rules BLOCK from LAN to SERVERS source "
             "192.168.10.50 destination any action deny", "commit", "exit", "exit"])
-        self.assertIn("Ended 1 open connection(s)", out)
+        self.assertIn("Configuration committed successfully", out)
         self.assertEqual(db_of(s)["states"], [])
 
 
@@ -318,6 +322,58 @@ class SshTests(unittest.TestCase):
         out = b.post("diagnostics/command_prompt", {"command": "ntpq -pn"})
         self.assertIn("192.0.2.123", out["output"])     # ...and the REST API takes over
         self.assertTrue(b.ssh_failed)
+
+
+class EnvFileTests(unittest.TestCase):
+    def args(self, *argv):
+        import argparse
+        p = argparse.ArgumentParser()
+        core.add_common_args(p)
+        return p.parse_args(list(argv))
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.env = os.path.join(self.dir, ".env")
+        with open(self.env, "w", encoding="utf-8") as f:
+            f.write("# settings\n"
+                    "PFSENSE_HOST=192.0.2.1\n"
+                    "export PFSENSE_API_KEY='abc 123'\n"
+                    "PFSENSE_INSECURE=yes   # self-signed\n"
+                    "PFSENSE_SSH=yes\n"
+                    "PFSENSE_SSH_OPTIONS=A=1; B=2\n"
+                    "PFSENSE_EDGE_HOST=198.51.100.1\n"
+                    "PFSENSE_EDGE_SSH=ops@198.51.100.1\n")
+        self.saved = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("PFSENSE_")}
+
+    def tearDown(self):
+        os.environ.update(self.saved)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_reads_file(self):
+        a = self.args("--env-file", self.env)
+        core.apply_env(a)
+        self.assertEqual((a.host, a.api_key, a.insecure, a.ssh, a.ssh_option),
+                         ("192.0.2.1", "abc 123", True, "", ["A=1", "B=2"]))
+
+    def test_command_line_and_environment_win(self):
+        os.environ["PFSENSE_HOST"] = "192.0.2.9"
+        a = self.args("--env-file", self.env)
+        core.apply_env(a)
+        self.assertEqual(a.host, "192.0.2.9")
+        a = self.args("--env-file", self.env, "--host", "192.0.2.7")
+        core.apply_env(a)
+        self.assertEqual(a.host, "192.0.2.7")
+
+    def test_profile(self):
+        a = self.args("--env-file", self.env, "--profile", "edge")
+        core.apply_env(a)
+        self.assertEqual((a.host, a.ssh, a.api_key), ("198.51.100.1", "ops@198.51.100.1", "abc 123"))
+        with self.assertRaises(SystemExit):
+            core.apply_env(self.args("--env-file", self.env, "--profile", "nope"))
+
+    def test_missing_named_file(self):
+        with self.assertRaises(SystemExit):
+            core.apply_env(self.args("--env-file", os.path.join(self.dir, "none.env")))
 
 
 class TimerTest(unittest.TestCase):

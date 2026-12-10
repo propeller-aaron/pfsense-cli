@@ -78,6 +78,102 @@ def _kw(tok, words, pos):
     return w
 
 
+GUI_ACL_PREFIX = "pfSense_"   # read-only lists that show the rules made in the pfSense GUI
+
+
+def cisco_mac(mac):
+    h = (mac or "").replace(":", "").replace("-", "").lower()
+    return ".".join(h[i:i + 4] for i in range(0, 12, 4)) if len(h) == 12 else mac
+
+
+def media_speed(media):
+    """'1000baseT <full-duplex>' -> (1000, 'full')."""
+    m = re.search(r"(\d+)(G|M)?base", media or "", re.I)
+    mbps = 1000
+    if m:
+        mbps = int(m.group(1)) * (1000 if (m.group(2) or "").upper() == "G" else 1)
+    return mbps, ("half" if "half" in (media or "") else "full")
+
+
+def ios_uptime(text):
+    """pfSense '3 Days 04 Hours 12 Minutes' -> IOS '3 days, 4 hours, 12 minutes'."""
+    parts = re.findall(r"(\d+)\s+(Day|Hour|Minute|Second)", text or "", re.I)
+    out = [f"{int(n)} {u.lower()}{'s' if int(n) != 1 else ''}" for n, u in parts
+           if u.lower() != "second"]
+    return ", ".join(out) or "0 minutes"
+
+
+MONTHS = {m: i for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
+
+
+def syslog_key(text):
+    m = re.match(r"(\w{3})\s+(\d+) (\d\d:\d\d:\d\d)", text or "")
+    return (MONTHS.get(m.group(1), 0), int(m.group(2)), m.group(3)) if m else (0, 0, "")
+
+
+def ios_syslog_line(text):
+    """'Dec 10 09:00:01 fw sshd[100]: Accepted ...' -> 'Dec 10 09:00:01: %SYS-6-SSHD: Accepted ...'."""
+    m = re.match(r"(\w{3}\s+\d+ \d\d:\d\d:\d\d) \S+ ([\w./-]+?)(?:\[\d+\])?: (.*)$", text or "")
+    if not m:
+        return text
+    proc = re.sub(r"[^A-Z0-9]", "_", m.group(2).split("/")[-1].upper())
+    msg = m.group(3)
+    sev = 6
+    lv = re.match(r"(EMERG|ALERT|CRIT|ERROR|WARNING|NOTICE|INFO|DEBUG):?\s+", msg)
+    if lv:
+        sev = {"EMERG": 0, "ALERT": 1, "CRIT": 2, "ERROR": 3, "WARNING": 4, "NOTICE": 5,
+               "INFO": 6, "DEBUG": 7}[lv.group(1)]
+        msg = msg[lv.end():]
+    return f"{m.group(1)}: %SYS-{sev}-{proc}: {msg}"
+
+
+def sis_state(st):
+    s = (st.get("state") or "").upper()
+    if "ESTABLISHED" in s or s.startswith(("MULTIPLE", "0:0")):
+        return "SIS_OPEN"
+    if "SYN" in s or s.startswith("SINGLE") or "NO_TRAFFIC" in s:
+        return "SIS_OPENING"
+    return "SIS_CLOSING"
+
+
+def inspect_proto(st):
+    p = (st.get("protocol") or "").lower()
+    dport = (st.get("destination") or "").rsplit(":", 1)[-1]
+    names = {"22": "ssh", "23": "telnet", "25": "smtp", "53": "dns", "80": "http",
+             "110": "pop3", "443": "https", "445": "cifs", "3389": "rdp"}
+    if p in ("tcp", "udp"):
+        return names.get(dport, p)
+    return p or "ip"
+
+
+def ios_route_lines(routes):
+    """IOS 'show ip route' body: classful headers, then routes with their codes."""
+    out = []
+    groups = {}
+    for net, code, text in routes:
+        if net.prefixlen == 0:
+            out.append(f"{code:<6}{net} {text}")
+            continue
+        first = int(net.network_address) >> 24
+        cls = 8 if first < 128 else (16 if first < 192 else 24)
+        major = ipaddress.IPv4Network((int(net.network_address) >> (32 - cls) << (32 - cls), cls))
+        groups.setdefault(major, []).append((net, code, text))
+    for major in sorted(groups, key=lambda n: int(n.network_address)):
+        items = sorted(groups[major], key=lambda r: (int(r[0].network_address), r[0].prefixlen))
+        masks = {n.prefixlen for n, _, _ in items}
+        if len(items) == 1 and items[0][0] == major:
+            n, code, text = items[0]
+            out.append(f"{code:<6}{n} {text}")
+            continue
+        if len(masks) == 1:
+            out.append(f"      {major} is subnetted, {len(items)} subnet{'s' if len(items) != 1 else ''}")
+        else:
+            out.append(f"      {major} is variably subnetted, {len(items)} subnets, {len(masks)} masks")
+        for n, code, text in items:
+            out.append(f"{code:<9}{n} {text}")
+    return out
+
+
 class AclSpec:
     """Parses the part of an ACL entry after permit/deny."""
 
@@ -570,6 +666,7 @@ def plan_candidate(m):
 # --------------------------------------------------------------------------
 
 class IosShell(core.ShellBase):
+    API_ERROR = "% Error: {}"
     tool = "ios-pfsense"
     ns_re = r"^\[(ext|std)-acl "
 
@@ -677,15 +774,6 @@ class IosShell(core.ShellBase):
             raise
         actions = core.plan(self.live, plan_candidate(cand), self.ns_re)
         if actions:
-            old = ios_model(self.live)["bindings"]
-            for iid, name in cand["bindings"].items():
-                if old.get(iid) != name:
-                    gui = [r for r in self.live["rules"] if iid in r["interface"] and not tag_of(r)
-                           and not r.get("floating")]
-                    if gui:
-                        self.p(f"%Warning: {len(gui)} pfSense GUI rule(s) on "
-                               f"{cand['interfaces'][iid]['name']} sit below the implicit deny of "
-                               f"{name} and stop matching.")
             with self.working(f"Applying to {self.host}"):
                 ok = self.committer.commit(actions, list(self.op_lines))
             if not ok:
@@ -1148,23 +1236,36 @@ class IosShell(core.ShellBase):
     # -- show ---------------------------------------------------------------
     def show_version(self, v, k):
         self.refresh()
-        self.p(f"pfSense Software, Version {self.live['version']}")
-        s = self._system()
-        if s:
-            self.p(f"{self.host} uptime is {s.get('uptime', 'unknown')}")
-            self.p(f"{s.get('platform') or 'pfSense'} with {s.get('cpu_model') or 'unknown CPU'} "
-                   f"({s.get('cpu_count', '?')} CPU(s)), memory {s.get('mem_usage', '?')}% used")
-        self.p(f"ios-pfsense {VERSION}, managing {self.host} through the pfSense REST API "
-               f"({self.backend.label})")
-        self.p(f"{len(self.live['interfaces'])} interfaces, {len(self.live['rules'])} firewall rules, "
-               f"{len(self.live['routes'])} static routes")
+        s = self._system() or {}
+        ver = self.live["version"]
+        self.p(f"pfSense Software, Version {ver}")
+        self.p("Technical Support: https://www.netgate.com/support")
+        self.p("")
+        self.p(f"ROM: {s.get('bios_vendor') or 'Bootstrap'}, Version {s.get('bios_version') or ver}")
+        self.p("")
+        self.p(f"{self.host} uptime is {ios_uptime(s.get('uptime'))}")
+        self.p("System returned to ROM by power-on")
+        self.p(f'System image file is "pfSense-{ver}"')
+        self.p("")
+        cpu = s.get("cpu_model") or "unknown CPU"
+        self.p(f"{s.get('platform') or 'pfSense'} ({cpu}) processor with {s.get('cpu_count', 1)} "
+               f"CPU(s) and {s.get('mem_usage', '?')}% of memory in use.")
+        self.p(f"Processor board ID {s.get('serial') or s.get('netgate_id') or 'unknown'}")
+        n = len(self.live["interfaces"])
+        self.p(f"{n} interface{'s' if n != 1 else ''}")
+        self.p(f"{s.get('disk_usage', '?')}% of disk in use.")
+        self.p("")
+        self.p("Configuration register is 0x2102")
 
     def show_clock(self, v, k):
-        self.p(dt.datetime.now().astimezone().strftime("%H:%M:%S.000 %Z %a %b %d %Y"))
+        try:
+            t = self.backend.shell('date "+%H:%M:%S.000 %Z %a %b %d %Y"', 20).strip()
+        except core.ApiError:
+            t = dt.datetime.now().astimezone().strftime("%H:%M:%S.000 %a %b %d %Y")
+        synced = bool(self.live["settings"].get("ntp"))
+        self.p(("" if synced else "*") + t)
         if k and k[-1] == "detail":
-            ntp = self.live["settings"].get("ntp")
-            self.p("Time source is NTP" if ntp else "No time source")
-            self.p("(the time shown is this computer's; pfSense keeps its own from NTP)")
+            self.p("Time source is NTP" if synced else "No time source")
 
     def show_history(self, v, k):
         for h in self.reader.history[-max(self.reader.history_size, 1):]:
@@ -1195,44 +1296,84 @@ class IosShell(core.ShellBase):
         self.refresh()
         m = ios_model(self.live)
         ids = [find_iface(m, v[0])] if v else list(m["interfaces"])
+        stats = {x.get("hwif"): x for x in self.backend.get("status/interfaces") or []}
         for iid in ids:
             it = m["interfaces"][iid]
             up = it["enable"] and it["status"] == "up"
             st = "administratively down" if not it["enable"] else ("up" if up else "down")
-            self.p(f"{it['name']} is {st}, line protocol is {'up' if up else 'down'}")
+            x = stats.get(it["hwif"], {})
+            mac = cisco_mac(it["mac"]) if it["mac"] else None
+            self.p(f"{it['name']} is {st}, line protocol is {'up' if up else 'down'} ")
             self.p(f"  Hardware is {it['hwif'] or 'unknown'}"
-                   + (f", address is {it['mac']}" if it["mac"] else ""))
-            self.p(f"  pfSense interface id {iid}, address type {it['typev4']}")
+                   + (f", address is {mac} (bia {mac})" if mac else ""))
+            self.p(f"  Description: pfSense {iid}")
             ip, pfx = self._iface_ip(it)
-            self.p(f"  Internet address is {ip}/{pfx}" if ip and pfx else "  Internet address is not set")
-            acl = m["bindings"].get(iid)
-            self.p(f"  Inbound  access list is {acl or 'not set'}")
-            self.p("  Outgoing access list is not set")
+            if ip and pfx:
+                self.p(f"  Internet address is {ip}/{pfx}")
+            mbps, duplex = media_speed(x.get("media"))
+            self.p(f"  MTU {x.get('mtu') or 1500} bytes, BW {mbps * 1000} Kbit/sec, DLY 10 usec, ")
+            self.p("     reliability 255/255, txload 1/255, rxload 1/255")
+            self.p("  Encapsulation ARPA, loopback not set")
+            self.p("  Keepalive set (10 sec)")
+            self.p(f"  {duplex.capitalize()}-duplex, {mbps}Mb/s, media type is {x.get('media') or 'unknown'}")
+            self.p("  ARP type: ARPA, ARP Timeout 04:00:00")
+            self.p(f"     {x.get('inpkts', 0)} packets input, {x.get('inbytes', 0)} bytes, 0 no buffer")
+            self.p(f"     {x.get('inerrs', 0)} input errors, 0 CRC, 0 frame, 0 overrun, 0 ignored")
+            self.p(f"     {x.get('outpkts', 0)} packets output, {x.get('outbytes', 0)} bytes, 0 underruns")
+            self.p(f"     {x.get('outerrs', 0)} output errors, {x.get('collisions', 0)} collisions, "
+                   f"0 interface resets")
 
     def show_ip_route(self, v, k):
         self.refresh()
         only = k[-1] if k and k[-1] in ("connected", "static") else None
-        self.p("Codes: C - connected, S - static")
-        self.p("       (built from pfSense interface and static route settings)")
+        self.p("Codes: L - local, C - connected, S - static, R - RIP, M - mobile, B - BGP")
+        self.p("       D - EIGRP, EX - EIGRP external, O - OSPF, IA - OSPF inter area ")
+        self.p("       N1 - OSPF NSSA external type 1, N2 - OSPF NSSA external type 2")
+        self.p("       E1 - OSPF external type 1, E2 - OSPF external type 2")
+        self.p("       i - IS-IS, su - IS-IS summary, L1 - IS-IS level-1, L2 - IS-IS level-2")
+        self.p("       ia - IS-IS inter area, * - candidate default, U - per-user static route")
+        self.p("       o - ODR, P - periodic downloaded static route, H - NHRP, l - LISP")
+        self.p("       + - replicated route, % - next hop override")
         self.p("")
-        lines = []
+        routes = []   # (network, code, text after the network)
+        default = None
+        for gw in self.live["gateways"].values():
+            if gw.get("default") and parse_ip(gw.get("gateway") or ""):
+                default = gw
+        st = {x.get("hwif"): x for x in self.backend.get("status/interfaces") or []}
+        if default is None:
+            for x in st.values():
+                if parse_ip(x.get("gateway") or "") and (x.get("descr") or "").upper().startswith("WAN"):
+                    default = {"gateway": x["gateway"], "ifname": x.get("descr")}
+                    break
+        if default:
+            dname = default.get("ifname") or self.live["interfaces"].get(
+                default.get("interface"), {}).get("name", "")
+            self.p(f"Gateway of last resort is {default['gateway']} to network 0.0.0.0")
+            routes.append((ipaddress.IPv4Network("0.0.0.0/0"), "S*",
+                           f"[1/0] via {default['gateway']}"))
+        else:
+            self.p("Gateway of last resort is not set")
+        self.p("")
         for it in self.live["interfaces"].values():
             ip, pfx = self._iface_ip(it)
             if ip and pfx and it["enable"]:
                 net = ipaddress.IPv4Network(f"{ip}/{pfx}", strict=False)
-                lines.append((net, f"C    {net} is directly connected, {it['name']}"))
+                routes.append((net, "C", f"is directly connected, {it['name']}"))
+                routes.append((ipaddress.IPv4Network(f"{ip}/32"), "L",
+                               f"is directly connected, {it['name']}"))
         gws = self.live["gateways"]
         for r in self.live["routes"]:
             if r.get("disabled"):
                 continue
             g = gws.get(r["gateway"], {})
-            ifname = self.live["interfaces"].get(g.get("interface"), {}).get("name", "?")
             via = g.get("gateway") if parse_ip(g.get("gateway") or "") else r["gateway"]
-            lines.append((ipaddress.IPv4Network(r["network"]),
-                          f"S    {r['network']} [1/0] via {via}, {ifname}"))
-        for net, l in sorted(lines, key=lambda x: (int(x[0].network_address), x[0].prefixlen)):
-            if only is None or l.startswith(only[0].upper()):
-                self.p(l)
+            routes.append((ipaddress.IPv4Network(r["network"]), "S", f"[1/0] via {via}"))
+        if only:
+            routes = [r for r in routes if r[1].rstrip("*").lower() in
+                      ({"connected": ("c", "l"), "static": ("s",)}[only])]
+        for line in ios_route_lines(routes):
+            self.p(line)
 
     def show_acls(self, v, k):
         self.refresh()
@@ -1247,6 +1388,9 @@ class IosShell(core.ShellBase):
             mt = TAG_RE.match(r.get("descr") or "")
             if mt and r.get("tracker"):
                 trackers.setdefault((mt.group(2), mt.group(3)), []).append(str(r["tracker"]))
+
+        def hits(n):
+            return f" ({n} match{'es' if n != 1 else ''})" if n else ""
         for name in sorted(m["acls"], key=lambda n: (not n.isdigit(), n.zfill(10))):
             if want and name.lower() != want.lower():
                 continue
@@ -1254,26 +1398,20 @@ class IosShell(core.ShellBase):
             self.p(f"{'Standard' if typ == 'standard' else 'Extended'} IP access list {name}")
             for seq in sorted(m["acls"][name]):
                 ent = m["acls"][name][seq]
-                if ent["remark"]:
-                    self.p(f"    remark {ent['remark']}")
                 n = sum(counts.get(t, 0) for t in trackers.get((name, str(seq)), []))
                 self.p(f"    {seq} {fmt_entry(ent['action'], ent['entry'], typ == 'standard')}"
-                       + (f" ({n} match{'es' if n != 1 else ''})" if n else ""))
-            on = [m["interfaces"][i]["name"] for i, n in m["bindings"].items() if n == name]
-            self.p(f"    (applied in on {', '.join(on)}; implicit deny at the end)")
-        if want:
-            return
+                       + hits(n))
         names = {iid: it["name"] for iid, it in self.live["interfaces"].items()}
         for iid, it in self.live["interfaces"].items():
             gui = [r for r in self.live["rules"] if iid in r["interface"] and not tag_of(r)
                    and not r.get("floating")]
-            if not gui:
+            name = GUI_ACL_PREFIX + it["name"]
+            if not gui or (want and name.lower() != want.lower()):
                 continue
-            self.p(f"pfSense GUI rules on {it['name']} (not managed here; first match wins)")
-            for r in gui:
-                n = counts.get(str(r.get("tracker")), 0)
-                self.p("    " + self._fmt_gui_rule(r, names)
-                       + (f" ({n} match{'es' if n != 1 else ''})" if n else ""))
+            self.p(f"Extended IP access list {name}")
+            for i, r in enumerate(gui, 1):
+                self.p(f"    {i * 10} {self._fmt_gui_rule(r, names).split('   !')[0]}"
+                       + hits(counts.get(str(r.get("tracker")), 0)))
 
     def _fmt_gui_rule(self, r, names):
         def a(x):
@@ -1313,8 +1451,18 @@ class IosShell(core.ShellBase):
         self.refresh()
         m = ios_model(self.live)
         st = m["settings"]
-        out = ["!", f"! pfSense {self.live['version']}, read through the REST API", "!",
-               f"hostname {self.host}"]
+        out = ["!"]
+        revs = self.backend.get("diagnostics/config_history/revisions") or []
+        if revs:
+            t = max(int(r.get("time") or 0) for r in revs)
+            who = (max(revs, key=lambda r: int(r.get("time") or 0)).get("description") or "")
+            who = who.split("@")[0].split(":")[0].strip() or "admin"
+            out += [f"! Last configuration change at "
+                    f"{dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime('%H:%M:%S UTC %a %b %d %Y')}"
+                    f" by {who}", "!"]
+        out += [f"version {self.live['version']}", "service timestamps debug datetime msec",
+                "service timestamps log datetime msec", "!", f"hostname {self.host}", "!",
+                "boot-start-marker", "boot-end-marker", "!"]
         tz = (st.get("timezone") or {}).get("timezone")
         if tz:
             out.append(f"clock timezone {tz}")
@@ -1326,7 +1474,7 @@ class IosShell(core.ShellBase):
         out.append("!")
         for iid, it in m["interfaces"].items():
             out.append(f"interface {it['name']}")
-            out.append(f" ! pfSense {iid} on {it['hwif']}")
+            out.append(f" description pfSense {iid} ({it['hwif']})")
             if it["typev4"] == "static" and it["ipaddr"]:
                 out.append(f" ip address {it['ipaddr']} {prefix_to_mask(it['subnet'])}")
             elif it["typev4"] == "dhcp":
@@ -1338,6 +1486,8 @@ class IosShell(core.ShellBase):
             if not it["enable"]:
                 out.append(" shutdown")
             out.append("!")
+        out.append("ip forward-protocol nd")
+        out.append("!")
         for r in m["routes"]:
             g = m["gateways"].get(r["gateway"], {})
             nh = g.get("gateway") if parse_ip(g.get("gateway") or "") else r["gateway"]
@@ -1370,26 +1520,21 @@ class IosShell(core.ShellBase):
                 if lg.get(x):
                     out.append(f"logging host {lg[x]}")
             out.append("!")
+        ln = self.prefs["line"]
+        out += ["!", "line con 0", " stopbits 1", "line vty 0 4"]
+        if "exec_timeout" in ln:
+            out.append(f" exec-timeout {ln['exec_timeout'] // 60} {ln['exec_timeout'] % 60}")
+        for key in ("length", "width"):
+            if key in ln:
+                out.append(f" {key} {ln[key]}")
+        if "history" in ln:
+            out.append(f" history size {ln['history']}")
+        out += [" login local", " transport input ssh", "!"]
         for t in st.get("ntp") or []:
             out.append(f"ntp server {t['timeserver']}" + (" prefer" if t.get("prefer") else ""))
-        if st.get("ntp"):
-            out.append("!")
-        ln = self.prefs["line"]
-        if ln:
-            out.append("line vty 0 4")
-            out.append(" ! kept on this computer, not on the firewall")
-            if "exec_timeout" in ln:
-                out.append(f" exec-timeout {ln['exec_timeout'] // 60} {ln['exec_timeout'] % 60}")
-            for key in ("length", "width"):
-                if key in ln:
-                    out.append(f" {key} {ln[key]}")
-            if "history" in ln:
-                out.append(f" history size {ln['history']}")
-            out.append("!")
         for n, c in sorted(self.prefs["aliases"].items()):
             out.append(f"alias exec {n} {c}")
-        out += ["! Rules made in the pfSense GUI are not shown here; see 'show access-lists'.",
-                "!", "end"]
+        out += ["!", "end"]
         text = "\n".join(out)
         self.p("Building configuration...")
         self.p("")
@@ -1397,15 +1542,24 @@ class IosShell(core.ShellBase):
         self.p(text)
 
     def show_commits(self, v, k):
-        entries = self.committer.journal()
-        if not entries:
-            self.p("% No commits recorded for this firewall from this computer.")
-            return
-        self.p(f"{'ID':<10}{'Time':<27}{'User':<12}{'Tool':<14}{'State':<16}Commands")
-        for e in entries[-20:]:
-            cmds = "; ".join(e["commands"])[:60]
-            self.p(f"{e['id']:<10}{e['time']:<27}{e['user'][:11]:<12}{e['tool'][:13]:<14}"
-                   f"{e['state']:<16}{cmds}")
+        """show archive log config all: changes from this CLI and from pfSense's own history."""
+        rows = []
+        for e in self.committer.journal():
+            t = e["time"]
+            for c in e["commands"]:
+                rows.append((t, f"{e['user']}@vty0", c.replace(" / ", "\n" + " " * 35 + "|  ")
+                             + ("" if e["state"] in ("committed", "unconfirmed") else "  ! undone")))
+        for r in self.backend.get("diagnostics/config_history/revisions") or []:
+            d = (r.get("description") or "").strip()
+            who, _, what = d.partition(": ")
+            if "(" in who and "ios-pfsense" in d or "panos-pfsense" in d:
+                continue
+            t = dt.datetime.fromtimestamp(int(r.get("time") or 0)).isoformat()
+            rows.append((t, (who or "pfSense")[:22], (what or d).strip()))
+        rows.sort(key=lambda x: x[0])
+        self.p(" idx   sess           user@line      Logged command")
+        for i, (t, who, cmd) in enumerate(rows, 1):
+            self.p(f"{i:>5}{i:>6}{who:>22}  |{cmd}")
 
     # -- commit / rollback -------------------------------------------------
     def write_mem(self, v, k):
@@ -1548,6 +1702,9 @@ class IosShell(core.ShellBase):
     def named_acl(self, v, k):
         typ = "standard" if "standard" in k else "extended"
         name = v[0]
+        if name.lower().startswith(GUI_ACL_PREFIX.lower()):
+            raise CliError(f"% {name}: names starting with {GUI_ACL_PREFIX} show the rules made "
+                           f"in the pfSense GUI and are read-only")
         if name.isdigit() and acl_kind_for(name) != typ:
             raise CliError(f"% {name} is a {acl_kind_for(name)} access list number.")
         if name not in self.cand["acls"] or self.cand["acl_type"].get(name) != typ:
@@ -1666,16 +1823,25 @@ class IosShell(core.ShellBase):
         self.reader.history = []
 
     def show_terminal(self, v, k):
-        ln = self.prefs["line"]
         to = self.reader.idle_timeout
-        self.p(f"Line 0, Location: \"{core.getpass.getuser()}\", Type: \"{os.environ.get('TERM', 'console')}\"")
+        self.p(f'Line 2, Location: "", Type: "{os.environ.get("TERM", "vt100")}"')
         self.p(f"Length: {self.term_length} lines, Width: {self.term_width} columns")
-        self.p("Idle EXEC timeout: " + ("never" if not to else
-                                         f"{to // 60} minute(s) {to % 60} second(s)"))
+        self.p("Status: PSI Enabled, Ready, Active, No Exit Banner, Automore On")
+        self.p("Capabilities: none")
+        self.p("Modem state: Idle")
+        self.p("Editing is enabled.")
         self.p(f"History is {'enabled' if self.reader.history_size else 'disabled'}, "
                f"history size is {self.reader.history_size}.")
-        self.p(f"Saved line settings (line vty): {ln or 'defaults'}")
-        self.p(f"Firewall: {self.host} through {self.backend.label}")
+        self.p("DNS resolution in show commands is enabled")
+        self.p("Full user help is disabled")
+        self.p("Allowed input transports are ssh.")
+        self.p("Allowed output transports are none.")
+        self.p("Preferred transport is ssh.")
+        self.p("No output characters are padded")
+        self.p("No special data dispatching characters")
+        self.p("Timeouts:      Idle EXEC    Idle Session   Modem Answer  Session   Dispatch")
+        idle = "never" if not to else f"{to // 3600:02}:{to % 3600 // 60:02}:{to % 60:02}"
+        self.p(f"               {idle:<13}never                        none     not set")
 
     # -- help / aliases -----------------------------------------------------
     def help_cmd(self, v, k):
@@ -1859,7 +2025,7 @@ class IosShell(core.ShellBase):
             raise CliError("% Unrecognized host or address.")
         self.p("Type escape sequence to abort.")
         self.p(f"Tracing the route to {host}")
-        self.p("")
+        self.p("VRF info: (vrf in name/id, vrf out name/id)")
         self.flush()
         d = self.backend.post("diagnostics/command_prompt",
                               {"command": f"traceroute -I -n -w 1 -q 3 -m 15 {host}"}, timeout=90) or {}
@@ -1871,7 +2037,7 @@ class IosShell(core.ShellBase):
             addr = re.search(r"\d+\.\d+\.\d+\.\d+", rest)
             times = [f"{round(float(t))} msec" for t in re.findall(r"([\d.]+) ms", rest)]
             stars = ["*"] * rest.count("*")
-            self.p(f"  {hop:>2} {addr.group() + ' ' if addr else ''}{' '.join(times + stars)}")
+            self.p(f" {hop:>2} {addr.group() + ' ' if addr else ''}{' '.join(times + stars)}")
 
     def reload(self, v, k):
         if self.revert_mark is not None:
@@ -1909,41 +2075,69 @@ class IosShell(core.ShellBase):
             return {}
 
     def show_processes(self, v, k):
-        s = self._system()
-        la = s.get("cpu_load_avg") or []
-        self.p(f"CPU utilization for five seconds: {s.get('cpu_usage', '?')}%; "
-               f"load average {', '.join(str(x) for x in la)} (1, 5, 15 minutes); "
-               f"{s.get('cpu_count', '?')} CPU(s)")
-        if k and k[-1] == "memory":
-            return self.show_memory(v, k)
-        self.p("")
-        self.p(f" {'Service':<22}{'Enabled':<9}{'Status':<9}Description")
-        for svc in self.backend.get("status/services") or []:
-            self.p(f" {svc.get('name', '')[:21]:<22}{'yes' if svc.get('enabled') else 'no':<9}"
-                   f"{'running' if svc.get('status') else 'stopped':<9}{svc.get('description', '')}")
+        s = self._system() or {}
+        la = s.get("cpu_load_avg") or [0, 0, 0]
+        cpu = round(float(s.get("cpu_usage") or 0))
+        self.p(f"CPU utilization for five seconds: {cpu}%/0%; one minute: "
+               f"{round(float(la[0]) * 100 / max(int(s.get('cpu_count') or 1), 1))}%; "
+               f"five minutes: {round(float(la[1]) * 100 / max(int(s.get('cpu_count') or 1), 1))}%")
+        self.p(" PID Runtime(ms)     Invoked      uSecs   5Sec   1Min   5Min TTY Process ")
+        for p in self._ps():
+            self.p(f"{p['pid']:>4} {p['ms']:>11} {0:>11} {0:>10} {p['cpu']:>5.2f}% {p['cpu']:>5.2f}% "
+                   f"{p['cpu']:>5.2f}% {0:>3} {p['comm']} ")
+
+    def _ps(self):
+        try:
+            out = self.backend.shell("ps -axo pid,time,pcpu,rss,comm", 30)
+        except core.ApiError:
+            return []
+        rows = []
+        for l in out.splitlines()[1:]:
+            f = l.split(None, 4)
+            if len(f) < 5:
+                continue
+            mins, _, secs = f[1].partition(":")
+            try:
+                ms = int((int(mins) * 60 + float(secs)) * 1000)
+            except ValueError:
+                ms = 0
+            rows.append({"pid": int(f[0]), "ms": ms, "cpu": float(f[2]), "rss": int(f[3]) * 1024,
+                         "comm": f[4]})
+        return sorted(rows, key=lambda r: -r["cpu"])
 
     def show_memory(self, v, k):
-        s = self._system()
-        self.p(f"Memory in use: {s.get('mem_usage', '?')}%   Swap in use: {s.get('swap_usage', '?')}%   "
-               f"Disk in use: {s.get('disk_usage', '?')}%")
-        self.p("(pfSense reports percentages; per-pool detail is not available through its API.)")
+        s = self._system() or {}
+        try:
+            total = int(self.backend.shell("sysctl -n hw.physmem", 20).strip())
+        except (core.ApiError, ValueError):
+            total = 0
+        used = total * int(s.get("mem_usage") or 0) // 100
+        self.p(f"{'':<16}{'Head':>8}{'Total(b)':>12}{'Used(b)':>12}{'Free(b)':>12}"
+               f"{'Lowest(b)':>12}{'Largest(b)':>12}")
+        self.p(f"{'Processor':<12}{'00000000':>12}{total:>12}{used:>12}{total - used:>12}"
+               f"{total - used:>12}{total - used:>12}")
 
     def show_environment(self, v, k):
-        s = self._system()
+        s = self._system() or {}
         t = s.get("temp_c")
-        self.p(f"Temperature: {f'{t} C' if t is not None else 'no sensor reported'}")
-        self.p(f"CPU: {s.get('cpu_usage', '?')}%   Memory: {s.get('mem_usage', '?')}%")
+        if t is None:
+            self.p("% Environmental monitoring is not supported on this platform")
+            return
+        self.p("SYSTEM TEMPERATURE is OK")
+        self.p(f"System Temperature Value: {t} Degree Celsius")
 
     def show_inventory(self, v, k):
-        s = self._system()
+        s = self._system() or {}
         self.p(f'NAME: "Chassis", DESCR: "{s.get("platform") or "pfSense"}"')
-        self.p(f'PID: pfSense {self.live["version"]:<14}, VID: , SN: {s.get("serial") or "n/a"}')
+        self.p(f"PID: pfSense-{self.live['version']} , VID: V01  , "
+               f"SN: {s.get('serial') or s.get('netgate_id') or ''}")
         self.p("")
-        self.p(f'NAME: "CPU", DESCR: "{s.get("cpu_model") or "unknown"} x{s.get("cpu_count", "?")}"')
+        self.p(f'NAME: "CPU 0", DESCR: "{s.get("cpu_model") or "CPU"}"')
+        self.p(f"PID: CPU x{s.get('cpu_count', 1)}  , VID:      , SN: ")
         for it in self.live["interfaces"].values():
             self.p("")
-            self.p(f'NAME: "{it["name"]}", DESCR: "port {it["hwif"]}"'
-                   + (f', MAC: {it["mac"]}' if it["mac"] else ""))
+            self.p(f'NAME: "{it["name"]}", DESCR: "{it["hwif"]}"')
+            self.p(f"PID: {it['hwif']}  , VID:      , SN: {cisco_mac(it['mac']) if it['mac'] else ''}")
 
     def show_protocols(self, v, k):
         self.refresh()
@@ -1959,8 +2153,10 @@ class IosShell(core.ShellBase):
 
     def show_users(self, v, k):
         self.p("    Line       User       Host(s)              Idle       Location")
-        self.p(f"*  0 con 0     {core.getpass.getuser()[:10]:<11}{self.host[:20]:<21}00:00:00   "
-               f"{self.backend.label}")
+        self.p(f"*  2 vty 0     {self.user if hasattr(self, 'user') else core.getpass.getuser():<10} "
+               f"{'idle':<20} 00:00:00   {self.backend.label}")
+        self.p("")
+        self.p("  Interface    User               Mode         Idle     Peer Address")
 
     def show_arp(self, v, k):
         self.p(f"{'Protocol':<10}{'Address':<17}{'Age (min)':<11}{'Hardware Addr':<16}"
@@ -1976,21 +2172,22 @@ class IosShell(core.ShellBase):
     def show_hosts(self, v, k):
         st = self.live["settings"]
         dom = (st.get("hostname") or {}).get("domain")
+        ns = (st.get("dns") or {}).get("dnsserver") or []
         self.p(f"Default domain is {dom or 'not set'}")
         self.p("Name/address lookup uses domain service")
-        ns = ((st.get("dns") or {}).get("dnsserver")) or []
-        self.p(f"Name servers are {', '.join(ns) if ns else 'not set (pfSense uses its resolver)'}")
+        self.p(f"Name servers are {', '.join(ns) if ns else 'not set'}")
         self.p("")
-        self.p("Codes: s - static (pfSense DNS Resolver host overrides)")
-        self.p(f"{'Host':<32}{'Flags':<8}Address(es)")
-        try:
-            for h in self.backend.get("services/dns_resolver/host_overrides") or []:
-                ips = h.get("ip") or []
-                ips = ips if isinstance(ips, list) else [ips]
-                name = f"{h.get('host')}.{h.get('domain')}"
-                self.p(f"{name[:31]:<32}{'(s)':<8}{' '.join(ips)}")
-        except core.ApiError:
-            pass
+        self.p("Codes: UN - unknown, EX - expired, OK - OK, ?? - revalidate")
+        self.p("       temp - temporary, perm - permanent")
+        self.p("       NA - Not Applicable None - Not defined")
+        self.p("")
+        self.p(f"{'Host':<34}{'Port':<6}{'Flags':<12}{'Age':<4}{'Type':<5}Address(es)")
+        for h in (self.live.get("objects") or {}).get("host_override") or []:
+            name = ".".join(x for x in (h.get("host"), h.get("domain")) if x)
+            addrs = h.get("ip") or []
+            if isinstance(addrs, str):
+                addrs = [addrs]
+            self.p(f"{name[:33]:<34}{'None':<6}{'(perm, OK)':<12}{'0':<4}{'IP':<5}{' '.join(addrs)}")
 
     def _ntpq(self):
         try:
@@ -2019,36 +2216,66 @@ class IosShell(core.ShellBase):
         self.p(" * sys.peer, # selected, + candidate, - outlyer, x falseticker, ~ configured")
 
     def show_ntp_status(self, v, k):
-        rows = self._ntpq() or []
-        peer = next((r for r in rows if r.startswith("*")), None)
-        if peer:
-            f = peer[1:].split()
-            st = int(f[2]) + 1 if f[2].isdigit() else "?"
-            self.p(f"Clock is synchronized, stratum {st}, reference is {f[0]}")
-            self.p(f"clock offset is {f[8]} msec, root delay is {f[7]} msec")
-        else:
-            self.p("Clock is unsynchronized, no reference clock")
-        tz = (self.live["settings"].get("timezone") or {}).get("timezone")
-        self.p(f"time zone {tz or 'unknown'}")
+        peers = self._ntpq() or []
+        sel = next((l for l in peers if l.startswith("*")), None)
+        if not sel:
+            self.p("Clock is unsynchronized, stratum 16, no reference clock")
+            return
+        f = sel[1:].split()
+        self.p(f"Clock is synchronized, stratum {int(f[2]) + 1}, reference is {f[0]}")
+        self.p(f"clock offset is {float(f[8]):.4f} msec, root delay is {float(f[7]):.2f} msec")
+        self.p(f"root dispersion is {float(f[9]):.2f} msec, peer dispersion is {float(f[9]):.2f} msec")
+        self.p(f"system poll interval is {f[5]}, last update was {f[4]} sec ago.")
 
     def show_logging(self, v, k):
         ls = self.live["settings"].get("logs") or {}
         hosts = [ls.get(x) for x in ("remoteserver", "remoteserver2", "remoteserver3") if ls.get(x)]
         on = ls.get("enableremotelogging")
-        self.p("Syslog logging: enabled")
-        self.p("    Buffer logging: level informational (pfSense system log)")
-        if on and hosts:
-            for h in hosts:
-                self.p(f"    Logging to {h}  ({'all logs' if ls.get('logall') else 'selected logs'})")
-        else:
-            self.p("    Trap logging: disabled (no remote syslog server)")
-        self.p("")
-        self.p("Log Buffer:")
-        for e in self.backend.get("status/logs/system", {"limit": 100}) or []:
-            self.p(e.get("text", ""))
+        sysl = [e.get("text", "") for e in self.backend.get("status/logs/system", {"limit": 100}) or []]
         names = self._acl_names()
-        for x in core.firewall_log(self.backend, 1000):
-            self.p(self._acl_log_line(x, names))
+        fw = core.firewall_log(self.backend, 1000)
+        self.p("Syslog logging: enabled (0 messages dropped, 0 messages rate-limited, 0 flushes, "
+               "0 overruns, xml disabled, filtering disabled)")
+        self.p("")
+        self.p("No Active Message Discriminator.")
+        self.p("")
+        self.p("")
+        self.p("No Inactive Message Discriminator.")
+        self.p("")
+        self.p("")
+        self.p("    Console logging: level debugging, 0 messages logged, xml disabled,")
+        self.p("                     filtering disabled")
+        self.p(f"    Monitor logging: level debugging, 0 messages logged, xml disabled,")
+        self.p("                     filtering disabled")
+        self.p(f"    Buffer logging:  level debugging, {len(sysl) + len(fw)} messages logged, "
+               f"xml disabled,")
+        self.p("                    filtering disabled")
+        self.p("    Exception Logging: size (4096 bytes)")
+        self.p("    Count and timestamp logging messages: disabled")
+        self.p("    Persistent logging: disabled")
+        self.p("")
+        self.p("No active filter modules.")
+        self.p("")
+        if on and hosts:
+            self.p(f"    Trap logging: level informational, {len(sysl) + len(fw)} message lines logged")
+            for h in hosts:
+                self.p(f"        Logging to {h}  (udp port 514, audit disabled,")
+                self.p("              link up),")
+                self.p(f"              {len(sysl) + len(fw)} message lines logged, ")
+                self.p("              0 message lines rate-limited, ")
+                self.p("              0 message lines dropped-by-MD, ")
+                self.p("              xml disabled, sequence number disabled")
+                self.p("              filtering disabled")
+        else:
+            self.p("    Trap logging: level informational, 0 message lines logged")
+        self.p("")
+        self.p("Log Buffer (4096 bytes):")
+        self.p("")
+        rows = [(syslog_key(t), ios_syslog_line(t)) for t in sysl if t]
+        rows += [(syslog_key(x["time"]), self._acl_log_line(x, names)) for x in fw]
+        for _, line in sorted(rows, key=lambda r: r[0]):
+            if line:
+                self.p(line)
 
     def _acl_names(self):
         names = {}
@@ -2148,40 +2375,49 @@ class IosShell(core.ShellBase):
             self._mon_proc = None
 
     def clear_acl_counters(self, v, k):
-        if v:
-            self.p("% pfSense clears the counters of every access list at once.")
-        core.clear_rule_counters(self.backend)
+        core.clear_rule_counters(self.backend)   # pf zeroes every list's counters at once
 
     def show_inspect_sessions(self, v, k):
         rows = self.backend.get("firewall/states", {"limit": 500}) or []
-        self.p("Established Sessions")
+        groups = {"Established Sessions": [], "Half-open Sessions": [], "Closing Sessions": []}
         for st in rows:
-            src = (st.get("source") or "").replace(":", "(", 1) + ")" if ":" in (st.get("source") or "") else st.get("source")
-            dst = (st.get("destination") or "").replace(":", "(", 1) + ")" if ":" in (st.get("destination") or "") else st.get("destination")
-            self.p(f" Session {st.get('id', 0)} ({src})=>({dst}) {st.get('protocol', '')} "
-                   f"{st.get('state', '')}")
-            if "detail" in k:
-                self.p(f"  Created {st.get('age', '')} ago, bytes {st.get('bytes_total', '')}, "
-                       f"interface {st.get('interface', '')} {st.get('direction', '')}")
+            sis = sis_state(st)
+            groups[{"SIS_OPEN": "Established Sessions", "SIS_OPENING": "Half-open Sessions"}
+                   .get(sis, "Closing Sessions")].append((st, sis))
+        for title, lst in groups.items():
+            if not lst:
+                continue
+            self.p(title)
+            for st, sis in lst:
+                self.p(f" Session {int(st.get('id', 0)):08X} ({st.get('source')})=>"
+                       f"({st.get('destination')}) {inspect_proto(st)} {sis}")
+                if "detail" in k:
+                    self.p(f"  Created {st.get('age', '00:00:00')}, Last heard "
+                           f"{st.get('expires_in') or '00:00:00'}")
+                    self.p(f"  Bytes sent (initiator:responder) "
+                           f"[{st.get('bytes_out', st.get('bytes_total', 0))}:"
+                           f"{st.get('bytes_in', 0)}]")
 
     def clear_inspect_session(self, v, k):
+        try:
+            want = int(v[0], 16)
+        except ValueError:
+            raise CliError("% Invalid session number")
         rows = self.backend.get("firewall/states", {"limit": 5000}) or []
-        st = next((x for x in rows if str(x.get("id")) == v[0]), None)
+        st = next((x for x in rows if int(x.get("id", -1)) == want), None)
         if st is None:
             raise CliError(f"% Session {v[0]} not found")
         src = (st.get("source") or "").rsplit(":", 1)[0]
         dst = (st.get("destination") or "").rsplit(":", 1)[0]
-        n = core.kill_states(self.backend, src, dst)
-        self.p(f"% Cleared {n} session(s) between {src} and {dst}")
+        core.kill_states(self.backend, src, dst)
 
     def show_archive(self, v, k):
         revs = self.backend.get("diagnostics/config_history/revisions") or []
-        self.p(f"The pfSense configuration history holds {len(revs)} revision(s).")
-        self.p(" Archive #  Time                 Description")
-        for r in revs:
-            t = dt.datetime.fromtimestamp(int(r.get("time") or 0)).strftime("%Y-%m-%d %H:%M:%S")
-            self.p(f" {r.get('id', ''):<10} {t:<21}{(r.get('description') or '').strip()}")
-        self.p("Commits made with this CLI: 'show archive log config all'.")
+        self.p("The maximum archive configurations allowed is 30.")
+        self.p(f"The next archive file will be named config-history:{len(revs) + 1}")
+        self.p(" Archive #  Name")
+        for i, r in enumerate(revs, 1):
+            self.p(f"   {i:<8} config-history:{i}" + (" <- Most Recent" if i == len(revs) else ""))
 
     def show_rollback_timer(self, v, k):
         if self.revert_mark is None:
@@ -2228,10 +2464,6 @@ def main(argv=None):
     except core.ApiError as e:
         raise SystemExit(f"Could not read the firewall: {e}")
     core.audit(shell.tool, backend.label, "login")
-    print(f"ios-pfsense {VERSION}: Cisco IOS-style CLI for pfSense "
-          f"({shell.host}, pfSense {shell.live['version']}, {backend.label})")
-    print("Configuration lines take effect at once, as on IOS. Safety net: "
-          "'configure terminal revert timer <minutes>', then 'configure confirm'.")
     print()
     shell.loop()
 
