@@ -1,45 +1,129 @@
 # pfsense-cli
 
-Vendor-style command lines for pfSense, so people who know Cisco IOS or
-Palo Alto PAN-OS can manage a pfSense firewall with the commands they already know.
+Vendor-style command lines for pfSense, so people who know Cisco IOS or Palo Alto
+PAN-OS can manage a pfSense firewall with the commands they already know.
 
-- `ios_pfsense.py`: Packet Tracer-style Cisco IOS CLI (modes, `?` help, Tab
-  completion, abbreviations like `sh ip int br`, `| include`).
-- `panos_pfsense.py`: PAN-OS-style CLI (`configure`, `set`/`delete`/`edit`,
-  `commit`). *In progress.*
-- `pfsense_core.py`: the shared engine (pfSense REST API, staging, commit,
-  rollback, audit log).
+| Script | Feels like |
+|---|---|
+| `ios_pfsense.py` | Cisco IOS / Packet Tracer: `enable`, `conf t`, `sh ip int br`, `?`, Tab, `do`, `\| include` |
+| `panos_pfsense.py` | PAN-OS: `configure`, `set` / `delete` / `edit` / `move`, `commit`, `run`, `[edit ...]` levels |
 
-**Status: early work in progress. Test it against a lab pfSense, not production.**
+Both use `pfsense_core.py` (pfSense REST API, staging, commit, rollback, audit log).
+
+> **Status: early.** Everything is tested against the built-in mock firewall
+> (`python -m unittest discover -s tests`). It has **not yet been run against a real
+> pfSense**. In particular, check on a lab firewall that the REST API package honours
+> rule `placement` (the tools check this after every commit and roll back if not).
 
 ## Requirements
 
-- Python 3.9+ and `requests`
-- pfSense with the [pfSense REST API package](https://github.com/jaredhendrickson13/pfsense-api)
-  (API v2), and one API key per person
+- Python 3.9+ and `requests` (`pip install requests`)
+- pfSense with the [pfSense REST API package](https://github.com/jaredhendrickson13/pfsense-api) (API v2)
+- One pfSense user and API key **per person**, so pfSense's own logs show who did what
 
-## Try it without a firewall
+## Quick start
+
+Try it with no firewall (a built-in lab firewall):
 
 ```
 python ios_pfsense.py --mock
+python panos_pfsense.py --mock
 ```
 
-## Use it on a firewall
+On a firewall:
 
 ```
-set PFSENSE_API_KEY=...        (or --key-file, or you are prompted)
+set PFSENSE_API_KEY=...            (Windows; export on Linux/macOS)
 python ios_pfsense.py --host 192.168.1.1 --insecure
 ```
 
-`--insecure` skips HTTPS certificate checks for the default self-signed
-certificate; use `--ca-cert` when you can.
+| Option | Meaning |
+|---|---|
+| `--host` | Firewall address |
+| `--key-file` | File holding your API key (default: `PFSENSE_API_KEY`, else a prompt) |
+| `--ca-cert` | Verify the firewall's HTTPS certificate with this file |
+| `--insecure` | Skip the certificate check (pfSense's default certificate is self-signed) |
+| `--mock`, `--mock-state FILE` | Use the lab firewall, optionally saved to a file between runs |
 
-## How changes work
+## How changes work (both scripts)
 
-Commands are staged, not applied as you type. `show pending` lists them and the
-pfSense changes they will make. `commit` applies routes; anything that touches
-firewall rules or interfaces needs `commit confirmed <minutes>`, which rolls back
-by itself unless you type `configure confirm` in time. `rollback` undoes the
-last commit. Every commit is logged to `~/.pfsense-cli/audit.log`.
+1. **Staged, not live.** Commands build up pending changes. Nothing touches pfSense until you commit.
+2. **See before you commit.** `show pending` (IOS) or `run show config diff` (PAN) lists your
+   commands *and* the exact pfSense changes they will make.
+3. **Commit.** Route and service changes commit directly. Anything touching **firewall rules
+   or interfaces** must use `commit confirmed <minutes>`: it rolls back by itself unless you
+   confirm in time (`configure confirm` in IOS, `run request commit confirm` in PAN).
+   Quitting with an unconfirmed commit offers to keep it or roll it back.
+4. **Undo.** `rollback` (IOS) or `request commit rollback` (PAN) undoes the last commit.
+5. **Records.** Each commit is journaled in `~/.pfsense-cli/journal-<firewall>.json` and
+   logged in `~/.pfsense-cli/audit.log`.
 
-Full documentation and the IOS-to-pfSense command map are coming.
+If a commit fails partway, the part already applied is undone.
+
+**Limit of commit confirmed:** the rollback timer runs on your computer. If a change cuts
+the path between your computer and the firewall, the rollback cannot reach it either.
+Test risky changes on a lab firewall, and work from a path the change does not touch.
+
+## How the vendor ideas map onto pfSense
+
+pfSense filters traffic **as it enters an interface**, first match wins, and each interface
+has its own rule list. Both scripts put their rules **at the top** of that list and finish
+with a deny-all, matching vendor behaviour. Rules made in the pfSense GUI stay below and stop
+matching on that interface; the commit summary warns you when that happens.
+
+Rules created by these tools are tagged in their description (`[ext-acl WEB 10]`,
+`[pan ALLOW-WEB 1]`) so the tools can read them back. Don't edit those tags in the GUI.
+The two scripts won't manage the same interface.
+
+### IOS (`ios_pfsense.py`)
+
+| IOS | pfSense |
+|---|---|
+| `show ip interface brief`, `show interfaces [name]` | Interface status |
+| `show ip route [static\|connected]` | Interface networks and static routes (not the live kernel table) |
+| `show access-lists [name]` | Managed ACLs, plus the GUI rules on each interface (read-only) |
+| `show running-config` | Interfaces, routes and ACLs rebuilt in IOS form |
+| `interface <name>` | A pfSense interface, by name (`LAN`), id (`opt1`) or port (`igb1`) |
+| `shutdown` / `no shutdown` | Interface enable |
+| `ip address A.B.C.D M.M.M.M` | Static IPv4 address (static interfaces only) |
+| `ip route NET MASK NEXTHOP [name X]` | Static route. A gateway is created for a new next hop; a pfSense gateway name also works |
+| `access-list 1-99` / `100-199`, `ip access-list standard\|extended NAME` | A list of rules, created when applied |
+| `ip access-group NAME in` | Puts the ACL's rules at the top of that interface, then an implicit deny |
+| `permit\|deny ip\|tcp\|udp\|icmp SRC [port] DST [port] [log]` | One pass/block rule. `any`, `host`, `A.B.C.D wildcard`, `object-group ALIAS`; `eq`/`gt`/`lt`/`range` |
+| `remark TEXT` | Description of the next entry |
+| `commit`, `write memory`, `copy run start` | Commit |
+| `commit confirmed N` + `configure confirm` | Commit with automatic rollback |
+| `rollback`, `show commits`, `show pending`, `clear pending` | Undo, history, staged changes, discard |
+
+Not supported (rejected with a reason): `ip access-group ... out` (use `in` on the source
+interface), `description` (pfSense interfaces have no description field), non-contiguous
+wildcards, NAT, DHCP, VPN.
+
+### PAN-OS (`panos_pfsense.py`)
+
+| PAN-OS | pfSense |
+|---|---|
+| Zone | A pfSense interface (`LAN`, `WAN`, ...) |
+| Address object | A pfSense host/network alias |
+| `set service NAME protocol tcp\|udp port N[-M]` | A pfSense port alias (description `[pan-svc tcp]`) |
+| `set rulebase security rules R from Z to Z source .. destination .. service .. action ..` | One pfSense rule per from-zone x source x destination x service, at the top of the from-zone's interface |
+| `to <zone>` with `destination any` | Destination = that zone's network |
+| `action allow` / `deny`, `drop` / `reset-*` | pass / block / reject |
+| `move`, `rename`, `delete`, `edit`, `up`, `top` | As in PAN-OS |
+| interzone-default deny | A block rule after the managed rules on every zone with rules |
+| `set network virtual-router default routing-table ip static-route R destination X nexthop ip-address Y` | Static route (named by its description) |
+| `set network interface ethernet IF layer3 ip X/N`, `link-state down` | Interface address, enable |
+| `commit [description ..]`, `commit confirmed N`, `run request commit confirm` | Commit, commit with automatic rollback |
+| `show interface all`, `show routing route`, `show running security-policy`, `show config running\|candidate\|diff`, `show jobs all` | Status and config views |
+| `set cli config-output-format set` | `show` in set-command format |
+
+Setting a single value on a list (`source 10.1.1.1`) adds it; `[ a b ]` replaces the list.
+
+Not supported: App-ID (`application` must be `any`; `application-default` matches any
+port), `from any`, NAT, decryption, user-ID, profiles.
+
+## Tests
+
+```
+python -m unittest discover -s tests
+```

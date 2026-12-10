@@ -429,6 +429,9 @@ def node_options(node, partial):
     for c in node.children:
         if c.hidden:
             continue
+        if c.custom is not None:
+            out.extend(o for o in c.custom.options([], partial) if o[0] not in ("<cr>", "<Enter>"))
+            continue
         if partial is None:
             out.append((c.word, c.help))
         elif c.kind == "kw" and c.word.startswith(partial.lower()):
@@ -1227,8 +1230,9 @@ class ShellBase:
                 opts = node_options(w.node, partial)
         except CliError:
             return None
-        words = [o for o, _ in opts if not o.startswith("<") and not o.isupper()
-                 and o != "A.B.C.D"]
+        placeholders = {"WORD", "LINE", "A.B.C.D", "A.B.C.D/N", "NAME", "VALUE"}
+        words = [o for o, _ in opts if not o.startswith("<") and o not in placeholders
+                 and o.lower().startswith(partial.lower())]
         if len(words) == 1:
             return buf[: len(buf) - len(partial)] + words[0] + " "
         return None
